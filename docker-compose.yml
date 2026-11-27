@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: science351_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-science351}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-science351_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-science351}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - science351_pgdata:/var/lib/postgresql/data
+      - ./backend/sql/init_postgres.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-science351} -d ${POSTGRES_DB:-science351}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  science351_pgdata:
+    name: science351_pgdata

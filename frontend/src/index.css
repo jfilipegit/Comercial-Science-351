@@ -1,0 +1,178 @@
+:root {
+  /* Paleta Oficial Science351.pt (Elementor Global Tokens) */
+  --s351-primary: #1724A9;
+  --s351-primary-hover: #0E1B77;
+  --s351-primary-soft: #EEF2FF;
+  --s351-accent: #3368C6;
+  --s351-navy: #031B4E;
+  --s351-night: #00062A;
+  --s351-black: #000000;
+
+  --s351-surface: #FFFFFF;
+  --s351-canvas: #F4F8FF;
+  --s351-surface-alt: #F8FAFD;
+
+  --s351-ink: #031B4E;
+  --s351-slate: #32373C;
+  --s351-muted: #656565;
+  --s351-subtle: #8A91AC;
+
+  --s351-border: #E4E4E4;
+  --s351-border-strong: #CCCCCC;
+
+  /* Estados semânticos laboratoriais (uso restrito a estado) */
+  --s351-success: #0D7A5F;
+  --s351-success-soft: #ECFDF5;
+  --s351-warning: #B45309;
+  --s351-warning-soft: #FFFBEB;
+  --s351-danger: #B91C1C;
+  --s351-danger-soft: #FEF2F2;
+
+  /* Geometria arquitetónica Science351.pt */
+  --s351-radius-none: 0px;
+  --s351-radius-xs: 2px;
+  --s351-radius-sm: 4px;
+
+  font-family: 'Roboto', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: var(--s351-slate);
+  background-color: var(--s351-canvas);
+}
+
+h1, h2, h3, h4 {
+  font-family: 'Ubuntu', 'Roboto', sans-serif;
+  color: var(--s351-navy);
+  letter-spacing: -0.01em;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  min-height: 100vh;
+  background-color: var(--s351-canvas);
+  color: var(--s351-slate);
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Botões e Etiquetas Tipográficas Science 351 */
+button {
+  font-family: 'Ubuntu', 'Roboto', sans-serif;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+input, select, textarea {
+  font-family: 'Roboto', sans-serif;
+}
+
+.s351-eyebrow {
+  font-family: 'Ubuntu', 'Roboto', sans-serif;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 700;
+}
+
+.s351-card {
+  background-color: var(--s351-surface);
+  border: 1px solid var(--s351-border);
+  border-radius: var(--s351-radius-sm);
+}
+
+.s351-kpi-card {
+  background-color: var(--s351-surface);
+  border: 1px solid var(--s351-border);
+  border-top: 3px solid var(--s351-primary);
+  border-radius: var(--s351-radius-xs);
+  padding: 1.15rem 1.25rem;
+}
+
+.s351-btn-primary {
+  background-color: var(--s351-primary);
+  color: #ffffff;
+  border: 1px solid var(--s351-primary);
+  border-radius: var(--s351-radius-xs);
+  font-family: 'Ubuntu', sans-serif;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+}
+
+.s351-btn-primary:hover:not(:disabled) {
+  background-color: var(--s351-primary-hover);
+  border-color: var(--s351-primary-hover);
+}
+
+.s351-btn-dark {
+  background-color: var(--s351-navy);
+  color: #ffffff;
+  border: 1px solid var(--s351-navy);
+  border-radius: var(--s351-radius-xs);
+  font-family: 'Ubuntu', sans-serif;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+}
+
+.s351-btn-dark:hover:not(:disabled) {
+  background-color: var(--s351-black);
+  border-color: var(--s351-black);
+}
+
+.crm-filter-control {
+  height: 34px;
+  line-height: 1.25;
+  border: 1px solid var(--s351-border-strong);
+  border-radius: var(--s351-radius-xs);
+  padding: 0.35rem 0.6rem;
+  font-size: 0.78rem;
+  color: var(--s351-ink);
+  background-color: #ffffff;
+  outline: none;
+  box-sizing: border-box;
+  vertical-align: middle;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.crm-filter-control:focus {
+  border-color: var(--s351-primary);
+  box-shadow: 0 0 0 2px rgba(23, 36, 169, 0.16);
+}
+
+.crm-table-row:hover td {
+  background-color: var(--s351-canvas) !important;
+}
+
+/* Scrollbar limpa Science 351 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--s351-canvas);
+}
+
+::-webkit-scrollbar-thumb {
+  background: #c5cde0;
+  border-radius: 2px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--s351-accent);
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}

@@ -1,0 +1,26 @@
+# Ambiente & Segredos
+.env
+.env.local
+
+# Backups & Bases de Dados locais
+backups/
+*.dump
+*.sql
+*.sql.gz
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.xlsx
+
+# Python
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+.vite/
