@@ -46,7 +46,7 @@ FTO_LEGAL_DISCLAIMERS: Dict[str, str] = {
     "PT": (
         "Salvaguarda Jurídica (FTO Preliminar): A presente análise de patentes constitui um rastreio técnico "
         "preliminar de estado da técnica e liberdade de operação (Freedom-to-Operate — FTO) baseado em bases "
-        "públicas (EPO OPS, OEPM/INVENES, Google Patents, Lens) e NÃO constitui um parecer jurídico formal de FTO. "
+        "públicas (EPO OPS, OEPM/INVENES, WIPO PATENTSCOPE, Swissreg IPI CH, USPTO PatentsView, Google Patents, Lens) e NÃO constitui um parecer jurídico formal de FTO. "
         "A Science 351 proíbe a reprodução comercial direta de reivindicações (claims) de patentes ativas no "
         "território do cliente, orientando os projetos de I&D para rotas de Design-Around e geração de nova "
         "Propriedade Intelectual exclusiva. Antes de qualquer industrialização ou comercialização, recomenda-se "
@@ -55,7 +55,7 @@ FTO_LEGAL_DISCLAIMERS: Dict[str, str] = {
     "ES": (
         "Salvaguarda Jurídica (FTO Preliminar): El presente análisis de patentes constituye un cribado técnico "
         "preliminar del estado de la técnica y libertad de operación (Freedom-to-Operate — FTO) basado en bases "
-        "públicas (EPO OPS, OEPM/INVENES, Google Patents, Lens) y NO constituye un dictamen jurídico formal de FTO. "
+        "públicas (EPO OPS, OEPM/INVENES, WIPO PATENTSCOPE, Swissreg IPI CH, Google Patents, Lens) y NO constituye un dictamen jurídico formal de FTO. "
         "Science 351 prohíbe la reproducción comercial directa de reivindicaciones (claims) de patentes activas en "
         "el territorio del cliente, orientando los proyectos de I+D+i hacia rutas de Design-Around y generación de "
         "nueva Propiedad Industrial exclusiva. Antes de cualquier industrialización o comercialización, se recomienda "
@@ -63,8 +63,8 @@ FTO_LEGAL_DISCLAIMERS: Dict[str, str] = {
     ),
     "EN": (
         "Legal Safeguard (Preliminary FTO Disclaimer): This patent analysis is a preliminary technical prior-art "
-        "and Freedom-to-Operate (FTO) screening based on public patent databases (EPO OPS, OEPM/INVENES, Google "
-        "Patents, Lens) and does NOT constitute a formal legal FTO opinion. Science 351 strictly prohibits direct "
+        "and Freedom-to-Operate (FTO) screening based on public patent databases (EPO OPS, OEPM/INVENES, WIPO PATENTSCOPE, "
+        "Swissreg IPI CH, Google Patents, Lens) and does NOT constitute a formal legal FTO opinion. Science 351 strictly prohibits direct "
         "commercial reproduction of active patent claims in the client's territory, steering R&D projects toward "
         "Design-Around routes and proprietary IP generation. Formal legal clearance by a qualified Patent Attorney "
         "or European Patent Attorney is recommended prior to industrial scale-up or commercialization."
@@ -127,9 +127,15 @@ def _infer_legal_status(
 ) -> str:
     cy = current_year or date.today().year
     exp_low = (explicit_status or "").strip().lower()
-    if any(k in exp_low for k in ("caduc", "lapsed", "withdrawn", "revoked", "cease", "abandoned")):
+    if any(
+        k in exp_low
+        for k in (
+            "caduc", "lapsed", "withdrawn", "revoked", "cease", "abandoned",
+            "erloschen", "radié", "gelöscht", "zurückgezogen", "inactive", "extinta",
+        )
+    ):
         return "Caducada"
-    if any(k in exp_low for k in ("expir", "expired")):
+    if any(k in exp_low for k in ("expir", "expired", "abgelaufen")):
         return "Expirada"
     if expiration_year is not None and expiration_year < cy:
         return "Expirada"
@@ -139,9 +145,20 @@ def _infer_legal_status(
         m_kc = re.search(r"([ABTUY]\d?)$", (doc_id or "").strip().upper())
         kc = m_kc.group(1) if m_kc else ""
 
-    if any(k in exp_low for k in ("active", "ativa", "granted", "concedida")):
+    if any(
+        k in exp_low
+        for k in (
+            "active", "ativa", "granted", "concedida", "vigente",
+            "in kraft", "en vigueur", "in force", "erteilt", "délivré", "valid",
+        )
+    ):
         return "Ativa / Concedida"
-    if any(k in exp_low for k in ("pending", "pendente", "application")):
+    if any(
+        k in exp_low
+        for k in (
+            "pending", "pendente", "application", "anhängig", "en suspens", "published", "pct",
+        )
+    ):
         return "Pendente"
 
     if kc.startswith(("B", "T", "E")):
@@ -151,14 +168,15 @@ def _infer_legal_status(
     return "Ativa / Concedida" if (expiration_year is None or expiration_year >= cy) else "Expirada"
 
 
-def _infer_jurisdictions(doc_id: str, raw_jurisdictions: Any) -> List[str]:
+def _infer_jurisdictions(doc_id: str, raw_jurisdictions: Any, designated_states: Any = None) -> List[str]:
     out: List[str] = []
-    if isinstance(raw_jurisdictions, list):
-        for j in raw_jurisdictions:
-            code = str(j or "").strip().upper()[:2]
-            if code and code.isalpha() and code not in out:
-                out.append(code)
-    m = re.match(r"^(?:PATENT:|OEPM:)?([A-Z]{2})", (doc_id or "").strip().upper())
+    for bucket in (raw_jurisdictions, designated_states):
+        if isinstance(bucket, list):
+            for j in bucket:
+                code = str(j or "").strip().upper()[:2]
+                if code and code.isalpha() and code not in out:
+                    out.append(code)
+    m = re.match(r"^(?:PATENT:|OEPM:|WIPO:|SWISSREG:)?([A-Z]{2})", (doc_id or "").strip().upper())
     if m:
         cc = m.group(1)
         if cc not in out:
@@ -174,7 +192,7 @@ def _is_protected_in_territory(jurisdictions: List[str], target_country: str) ->
     if "EP" in jset and tc in EPC_MEMBER_STATES:
         return True
     if "WO" in jset:
-        # Pedido PCT internacional em fase potencial de entrada nacional/regional
+        # Pedido PCT internacional em fase potencial de entrada nacional/regional (designando EP/CH/PT/ES)
         return True
     return False
 
@@ -184,7 +202,7 @@ def _matches_client_or_supplier(applicant: str, target_company_name: str) -> Tup
     if not app_low:
         return False, ""
     comp_low = (target_company_name or "").strip().lower()
-    stop = {"sa", "sl", "slu", "lda", "ltd", "inc", "gmbh", "group", "grupo", "industrias", "industria", "s.a", "s.l", "portugal", "espana", "españa", "spain"}
+    stop = {"sa", "sl", "slu", "lda", "ltd", "inc", "gmbh", "ag", "group", "grupo", "industrias", "industria", "s.a", "s.l", "portugal", "espana", "españa", "spain", "schweiz", "suisse", "switzerland"}
     comp_tokens = [t for t in re.findall(r"[a-z0-9]{4,}", comp_low) if t not in stop]
     if comp_tokens and any(tok in app_low for tok in comp_tokens[:2]):
         return True, "Titularidade da própria empresa-alvo"
@@ -199,12 +217,25 @@ def is_patent_record(doc: Dict[str, Any]) -> bool:
         return False
     if doc.get("domain_tag") == "patent_fto":
         return True
+    provider = str(doc.get("provider") or "").strip().lower()
+    if provider in ("epo_ops", "oepm_invenes", "wipo_patentscope", "swissreg_ipi"):
+        return True
     src = str(doc.get("source") or "").lower()
     doi = str(doc.get("doi") or "").upper()
     url = str(doc.get("url") or "").lower()
-    if any(k in src for k in ("epo ops", "oepm", "invenes", "google patents", "lens.org", "patent")):
+    if any(
+        k in src
+        for k in (
+            "epo ops", "oepm", "invenes", "google patents", "lens.org", "patent",
+            "wipo", "patentscope", "swissreg", "ipi ch", "ipi (",
+        )
+    ):
         return True
-    if doi.startswith(("PATENT:", "OEPM:", "EP", "WO", "US", "ES")) and ("espacenet" in url or "patents.google" in url or "lens.org" in url or doi.startswith(("PATENT:", "OEPM:"))):
+    if doi.startswith(("PATENT:", "OEPM:", "WIPO:", "SWISSREG:")):
+        return True
+    if doi.startswith(("EP", "WO", "US", "ES", "CH", "PT")) and any(
+        u in url for u in ("espacenet", "patents.google", "lens.org", "patentscope.wipo", "swissreg.ch")
+    ):
         return True
     return False
 
@@ -220,11 +251,16 @@ def classify_patent_fto(
     raw_doi = str(patent_doc.get("doi") or "")
     pub_num = str(
         patent_doc.get("publication_number")
-        or re.sub(r"^(?:PATENT:|OEPM:)", "", raw_doi, flags=re.IGNORECASE)
+        or re.sub(r"^(?:PATENT:|OEPM:|WIPO:|SWISSREG:)", "", raw_doi, flags=re.IGNORECASE)
         or ""
     ).strip().upper()
     family_id = str(patent_doc.get("family_id") or "").strip()
-    applicant = str(patent_doc.get("applicant") or "").strip()
+    applicant = str(
+        patent_doc.get("applicant")
+        or patent_doc.get("holder")
+        or patent_doc.get("owner")
+        or ""
+    ).strip()
     if not applicant:
         venue = str(patent_doc.get("venue") or "")
         if "•" in venue:
@@ -242,12 +278,17 @@ def classify_patent_fto(
         exp_year,
         current_year=current_year,
     )
-    jurisdictions = _infer_jurisdictions(pub_num, patent_doc.get("jurisdictions"))
+    jurisdictions = _infer_jurisdictions(
+        pub_num,
+        patent_doc.get("jurisdictions"),
+        patent_doc.get("designated_states"),
+    )
     tc = normalize_iso_country_code(target_country)
     protected_in_target = _is_protected_in_territory(jurisdictions, tc)
 
     is_client_or_partner, owner_note = _matches_client_or_supplier(applicant, target_company_name)
 
+    fto_warning = ""
     if is_client_or_partner:
         fto_class = FTO_STATUS_CLIENT_PARTNER
         fto_code = "CLIENT_OR_PARTNER"
@@ -266,13 +307,15 @@ def classify_patent_fto(
     else:
         fto_class = FTO_STATUS_ACTIVE_RISK
         fto_code = "ACTIVE_PATENT_RISK"
+        fto_warning = FTO_STATUS_ACTIVE_RISK
         rationale = (
-            f"Patente {legal_status.lower()} com proteção potencial em {tc} (jurisdições: {', '.join(jurisdictions)}; "
-            f"expiração prevista: {expected_expiration or 'em vigor'}). Proibida cópia direta das reivindicações."
+            f"{FTO_STATUS_ACTIVE_RISK} Patente {legal_status.lower()} com proteção vigente/potencial em {tc} "
+            f"(jurisdições: {', '.join(jurisdictions)}; expiração prevista: {expected_expiration or 'em vigor'}). "
+            f"Proibida cópia direta das reivindicações (claims)."
         )
         action = (
-            "Aplicar estratégia de Design-Around (substituição de reticulante/matriz/via de síntese fora dos "
-            "limites das claims) ou avaliar licenciamento formal junto do titular."
+            f"{FTO_STATUS_ACTIVE_RISK} Proibida cópia direta de claims — aplicar estratégia de Design-Around "
+            "(substituição de reticulante/matriz/via de síntese fora dos limites das claims) ou avaliar licenciamento formal junto do titular."
         )
 
     return {
@@ -287,10 +330,14 @@ def classify_patent_fto(
         "target_country": tc,
         "protected_in_target_country": protected_in_target,
         "fto_classification": fto_class,
+        "fto_warning": fto_warning,
+        "warning": fto_warning,
         "fto_code": fto_code,
         "fto_rationale": rationale,
         "recommended_action": action,
-        "source": str(patent_doc.get("source") or "EPO OPS / OEPM"),
+        "direct_copying_prohibited": True,
+        "source": str(patent_doc.get("source") or "EPO OPS / OEPM / WIPO / Swissreg"),
+        "provider": str(patent_doc.get("provider") or ""),
         "url": str(patent_doc.get("url") or ""),
     }
 
@@ -388,9 +435,29 @@ def build_patent_fto_assessment(
         else FTO_STATUS_FREE
     )
 
+    tc_norm = normalize_iso_country_code(target_country)
+    if active_risk:
+        active_ids = ", ".join(p["publication_number"] for p in active_risk[:5])
+        fto_summary = (
+            f"{FTO_STATUS_ACTIVE_RISK} Detetada(s) {len(active_risk)} patente(s) vigente(s) com proteção no "
+            f"mercado-alvo {tc_norm} ({active_ids}). Proibida cópia direta de reivindicações (claims); "
+            f"obrigatória estratégia de Design-Around ou licenciamento junto do titular."
+        )
+    elif client_list:
+        fto_summary = (
+            f"{FTO_STATUS_CLIENT_PARTNER} Identificada(s) {len(client_list)} patente(s) de titularidade do "
+            f"cliente/parceiro de matérias-primas em {tc_norm} (oportunidade de scale-up/licenciamento)."
+        )
+    else:
+        fto_summary = (
+            f"{FTO_STATUS_FREE} Triagem preliminar sem patentes ativas bloqueantes identificadas em {tc_norm} "
+            f"({len(classified)} patente(s) analisada(s)). Proibida cópia direta de claims sem validação jurídica formal."
+        )
+
     return {
         "overall_fto_status": overall_status,
-        "target_country": normalize_iso_country_code(target_country),
+        "fto_summary": fto_summary,
+        "target_country": tc_norm,
         "patents_analyzed_count": len(classified),
         "via_livre_count": len(free_list),
         "active_risk_count": len(active_risk),

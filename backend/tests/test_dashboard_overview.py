@@ -42,6 +42,10 @@ EXPECTED_LEAD_SOURCE_CATEGORIES = {
     "Patentes OEPM / EPO",
     "Expositores Feiras ES",
     "Centros Tecnológicos ES",
+    "Clústeres & Associações CH",
+    "ARAMIS / Innosuisse CH",
+    "Swissreg / Patentes CH",
+    "Vagas Técnicas CH",
     "CORDIS UE",
     "Vagas Técnicas (LinkedIn/Net-Empregos)",
     "Serper.dev",
@@ -58,6 +62,21 @@ EXPECTED_SCIENTIFIC_DB_IDS = [
     "digital_csic",
     "oepm_invenes",
     "cordis_eu",
+    "aramis_ch",
+    "eth_research",
+    "dora_lib4ri",
+    "infoscience_epfl",
+    "zenodo",
+    "wipo_patentscope",
+    "swissreg_ipi",
+    "nist_webbook",
+    "echa_reach",
+    "efsa_openfoodtox",
+    "rcaap_pt",
+    "fraunhofer_publica",
+    "core_api",
+    "uspto_patentsview",
+    "cameo_clp",
 ]
 
 
@@ -216,10 +235,10 @@ class TestDashboardOverview(unittest.TestCase):
             self.assertIn(bucket, eq)
             self.assertEqual(set(eq[bucket].keys()), {"count", "pct"})
 
-        # Módulo 4: scientific_databases_health
+        # Módulo 4: scientific_databases_health (20 conectores globais)
         sdh = data["scientific_databases_health"]
         dbs = sdh["databases"]
-        self.assertEqual(len(dbs), 10)
+        self.assertEqual(len(dbs), 25)
         self.assertEqual([d["id"] for d in dbs], EXPECTED_SCIENTIFIC_DB_IDS)
         for db in dbs:
             self.assertEqual(

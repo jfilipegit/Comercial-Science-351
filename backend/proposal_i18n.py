@@ -16,10 +16,13 @@ from typing import Any, Dict, List, Optional
 
 from country_rules import (
     BASE_MONTHLY_CREDITS,
+    CH_BILATERAL_FISCAL_TEXT,
+    CH_OPT_OUT_NOTICE,
     ES_LIS_FISCAL_TEXT,
     ES_OPT_OUT_NOTICE,
     PT_OPT_OUT_NOTICE,
     PT_SIFIDE_FISCAL_TEXT,
+    get_eur_to_chf_rate,
     get_tax_incentive_rule,
     normalize_country,
     normalize_iso_country_code,
@@ -77,6 +80,28 @@ def get_localized_fiscal_text(country: Optional[str], language: str) -> str:
             )
         return ES_LIS_FISCAL_TEXT
 
+    if iso_code == "CH":
+        if lang == "EN":
+            return (
+                "Swiss–Portuguese Financial & Bilateral R&D Framework: The Swiss cantonal R&D super-deduction "
+                "(Art. 25a STAF / RFFA) applies strictly to R&D executed within Switzerland and does NOT apply "
+                "to laboratory activities performed in Portugal. For Swiss industrial clients, economic value is "
+                "driven by (i) high laboratory cost efficiency in Portugal compared with domestic Swiss R&D costs, "
+                "(ii) verified EU export regulatory compliance (PPWR, REACH, ESPR), and (iii) eligibility for "
+                "bilateral collaborative R&D programs such as Innosuisse + ANI / Eurostars / Eureka "
+                "(subject to consortium approval and client tax/grant advisor validation)."
+            )
+        if lang == "ES":
+            return (
+                "Marco Financiero y Bilateral Suiza–Portugal: La superdeducción cantonal suiza de I+D "
+                "(Art. 25a STAF / RFFA) se aplica únicamente a actividades de I+D ejecutadas en territorio suizo "
+                "y NO aplica a trabajos de laboratorio ejecutados en Portugal. Para clientes suizos, el retorno "
+                "económico se sustenta en la eficiencia de costes de laboratorio en Portugal frente a los costes "
+                "internos en Suiza, la conformidad regulatoria para exportación a la UE (PPWR, REACH, ESPR) y la "
+                "elegibilidad para proyectos colaborativos bilaterales Innosuisse + ANI / Eurostars / Eureka."
+            )
+        return CH_BILATERAL_FISCAL_TEXT
+
     if iso_code != "PT":
         rule = get_tax_incentive_rule(iso_code)
         lbl = rule["label"]
@@ -112,10 +137,149 @@ def get_localized_fiscal_text(country: Optional[str], language: str) -> str:
     return PT_SIFIDE_FISCAL_TEXT
 
 
-def get_localized_compliance_notice(country: Optional[str], language: str) -> Dict[str, str]:
-    """Devolve a base legal B2B e nota obrigatória de opt-out no idioma da proposta."""
+def get_localized_compliance_notice(
+    country: Optional[str],
+    language: str,
+    *,
+    is_open_innovation: bool = False,
+    challenge_title: str = "",
+) -> Dict[str, Any]:
+    """
+    Devolve a base legal B2B e nota obrigatória de opt-out no idioma da proposta.
+    Quando `is_open_innovation=True`, sinaliza explicitamente que responder a um chamamento/desafio
+    público constitui contacto legítimo B2B mesmo em países de opt-in estrito (CH UWG Art. 3(1)(o) / DE UWG §7),
+    desbloqueando a abordagem direta de resposta ao desafio.
+    """
+    iso_code = normalize_iso_country_code(country)
     c_code = normalize_country(country)
-    lang = normalize_proposal_language(language, c_code)
+    lang = normalize_proposal_language(language, iso_code)
+    ch_ref = f" ('{challenge_title}')" if challenge_title else ""
+
+    if is_open_innovation:
+        strict_country = iso_code in ("CH", "DE", "DK", "AT")
+        law_ref = (
+            "CH UWG Art. 3(1)(o) / revFADP"
+            if iso_code == "CH"
+            else "DE UWG §7 / RGPD"
+            if iso_code == "DE"
+            else "CH UWG Art. 3(1)(o) / DE UWG §7 / ePrivacy"
+            if strict_country
+            else "RGPD Art. 6.1.b/f · LSSI-CE / Lei 41/2004"
+        )
+        if lang == "ES":
+            return {
+                "framework": f"Respuesta a Reto Público de Innovación Abierta ({law_ref})",
+                "legal_basis": (
+                    f"Contacto B2B Legítimo Desbloqueado — Respuesta directa a convocatoria pública de Innovación Abierta{ch_ref}: "
+                    "responder a un reto público publicado por la empresa constituye comunicación B2B solicitada y legítima, "
+                    "desbloqueando el contacto directo incluso en países de opt-in estricto (CH UWG Art. 3(1)(o) / DE UWG §7)."
+                ),
+                "opt_out_notice": (
+                    f"Aviso de Cumplimiento ({law_ref}): Esta comunicación se envía como respuesta directa y pertinente a su "
+                    f"convocatoria pública de Innovación Abierta{ch_ref} por Science 351 (Science 351 — Investigação e "
+                    "Desenvolvimento, Lda., Portugal · www.science351.pt · privacidade@science351.pt). "
+                    "Puede solicitar su baja (opt-out) en cualquier momento escribiendo a privacidade@science351.pt."
+                ),
+                "direct_challenge_response_unlocked": True,
+                "cold_email_allowed": True,
+            }
+        if lang == "EN":
+            return {
+                "framework": f"Public Open Innovation Challenge Response ({law_ref})",
+                "legal_basis": (
+                    f"Legitimate B2B Contact Unlocked — Direct response to public Open Innovation challenge{ch_ref}: "
+                    "responding to a company's public innovation call constitutes legitimate solicited B2B correspondence, "
+                    "unlocking direct challenge-response outreach even in strict opt-in jurisdictions (CH UWG Art. 3(1)(o) / DE UWG §7)."
+                ),
+                "opt_out_notice": (
+                    f"Legal Compliance Notice ({law_ref}): This message is sent as a direct technical response to your "
+                    f"public Open Innovation challenge{ch_ref} by Science 351 (Science 351 — Investigação e Desenvolvimento, Lda., "
+                    "Portugal · www.science351.pt · privacidade@science351.pt). "
+                    "You may opt out at any time at no cost by replying 'UNSUBSCRIBE' or emailing privacidade@science351.pt."
+                ),
+                "direct_challenge_response_unlocked": True,
+                "cold_email_allowed": True,
+            }
+        return {
+            "framework": f"Resposta a Desafio Público de Inovação Aberta ({law_ref})",
+            "legal_basis": (
+                f"Contacto Legítimo B2B Desbloqueado — Resposta direta a chamamento público de Inovação Aberta{ch_ref}: "
+                "responder a um desafio público publicado pela empresa constitui contacto legítimo B2B solicitado, "
+                "desbloqueando a abordagem direta mesmo em países de opt-in estrito (CH UWG Art. 3(1)(o) / DE UWG §7)."
+            ),
+            "opt_out_notice": (
+                f"Conformidade Legal ({law_ref}): Esta comunicação constitui resposta técnica direta ao vosso chamamento "
+                f"público de Inovação Aberta{ch_ref}, enviada por Science 351 (Science 351 — Investigação e Desenvolvimento, Lda., "
+                "Portugal · www.science351.pt · privacidade@science351.pt). "
+                "Pode exercer o direito de oposição (opt-out) a qualquer momento respondendo 'REMOVER' ou para privacidade@science351.pt."
+            ),
+            "direct_challenge_response_unlocked": True,
+            "cold_email_allowed": True,
+        }
+
+    if iso_code == "DE":
+        if lang == "ES":
+            return {
+                "framework": "UWG §7 / RGPD (Alemania)",
+                "legal_basis": "UWG §7 (Alemania) — Opt-in previo obligatorio para cold email B2B; contacto vía LinkedIn / Teléfono",
+                "opt_out_notice": "Aviso Legal Alemania (UWG §7): El correo en frío sin opt-in previo está bloqueado. Contacto vía LinkedIn / Teléfono.",
+            }
+        if lang == "EN":
+            return {
+                "framework": "German UWG §7 / GDPR",
+                "legal_basis": "German UWG §7 — Prior opt-in required for unsolicited B2B cold email; 1st contact via LinkedIn / Phone",
+                "opt_out_notice": "German Legal Compliance Notice (UWG §7 & GDPR): Unsolicited cold email without prior opt-in is restricted in Germany. First contact is via LinkedIn / Phone / Introduction.",
+            }
+        return {
+            "framework": "UWG §7 / RGPD (Alemanha)",
+            "legal_basis": "UWG §7 (Alemanha) — Opt-in prévio obrigatório para cold email B2B; 1.º contacto via LinkedIn / Telefone",
+            "opt_out_notice": "Conformidade Legal Alemanha (UWG §7): Cold email não solicitado bloqueado sem opt-in prévio. 1.º contacto via LinkedIn / Telefone.",
+        }
+
+    if c_code == "CH":
+        if lang == "EN":
+            return {
+                "framework": "UWG Art. 3(1)(o) / revFADP (Switzerland)",
+                "legal_basis": (
+                    "Swiss Federal Act against Unfair Competition (UWG Art. 3(1)(o)) & revFADP — "
+                    "Automated bulk cold emails prohibited without prior opt-in; 1st contact via LinkedIn / Phone / "
+                    "1-to-1 Executive Outreach with full sender identification and explicit opt-out"
+                ),
+                "opt_out_notice": (
+                    "Swiss Legal Compliance Notice (UWG Art. 3(1)(o) & revFADP): Automated mass cold emails without "
+                    "prior opt-in are strictly prohibited in Switzerland. First contact is conducted exclusively via "
+                    "LinkedIn / Phone / 1-to-1 Executive Outreach by Science 351 (Science 351 — Investigação e "
+                    "Desenvolvimento, Lda., Portugal · www.science351.pt · privacidade@science351.pt) with full "
+                    "sender identification. You may opt out at any time at no cost by replying 'UNSUBSCRIBE' or "
+                    "writing to privacidade@science351.pt."
+                ),
+            }
+        if lang == "ES":
+            return {
+                "framework": "UWG Art. 3(1)(o) / revFADP (Suiza)",
+                "legal_basis": (
+                    "Ley Federal Suiza contra la Competencia Desleal (UWG Art. 3(1)(o)) y revFADP — "
+                    "Envío masivo automatizado de correos en frío bloqueado sin opt-in previo; primer contacto vía "
+                    "LinkedIn / Teléfono / Contacto Ejecutivo 1-a-1 con identificación completa del remitente y opt-out"
+                ),
+                "opt_out_notice": (
+                    "Aviso Legal Suiza (UWG Art. 3(1)(o) y revFADP): El envío masivo automatizado de correos en frío "
+                    "sin opt-in previo está prohibido en Suiza. El primer contacto se realiza exclusivamente vía "
+                    "LinkedIn / Teléfono / Contacto Ejecutivo 1-a-1 por Science 351 (Science 351 — Investigação e "
+                    "Desenvolvimento, Lda., Portugal · www.science351.pt · privacidade@science351.pt) con identificación "
+                    "completa del remitente. Puede darse de baja (opt-out) en cualquier momento sin coste respondiendo "
+                    "'BAJA' o escribiendo a privacidade@science351.pt."
+                ),
+            }
+        return {
+            "framework": "UWG Art. 3(1)(o) / revFADP (Suíça)",
+            "legal_basis": (
+                "UWG Art. 3(1)(o) & revFADP (Suíça) — Envio automatizado de cold emails em massa bloqueado sem "
+                "opt-in prévio; 1.º contacto via LinkedIn / Telefone / Abordagem Executiva 1-a-1 com identificação "
+                "completa do remetente e opt-out explícito"
+            ),
+            "opt_out_notice": CH_OPT_OUT_NOTICE,
+        }
 
     if c_code == "ES":
         if lang == "ES":
@@ -174,12 +338,14 @@ def get_localized_compliance_notice(country: Optional[str], language: str) -> Di
 
 
 def _strip_monetary_mentions(text: str, lang: str = "PT") -> str:
-    """Remove qualquer valor monetário em € caso '1.º Contacto sem Preço' esteja ativo."""
+    """Remove qualquer valor monetário em € ou CHF caso '1.º Contacto sem Preço' esteja ativo."""
     placeholder = (
         "[bajo consulta]" if lang == "ES" else "[upon request]" if lang == "EN" else "[sob consulta]"
     )
     cleaned = re.sub(r"€\s*\d[\d.,\s\-–]*(?:/[a-zA-Z²2]+)?", placeholder, text or "")
     cleaned = re.sub(r"~?\s*\d[\d.,\-–]*\s*(?:€|EUR|euros?)(?:/[a-zA-Z²2]+)?", placeholder, cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"~?\s*CHF\s*\d[\d.,\s\-–]*(?:/[a-zA-Z²2]+)?", placeholder, cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"~?\s*\d[\d.,\-–]*\s*CHF(?:/[a-zA-Z²2]+)?", placeholder, cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"€/[\w²2]+", placeholder, cleaned)
     return cleaned
 
@@ -347,6 +513,10 @@ def _build_native_defaults(
         else ("6 months" if duration_months == 6 else "3 months (renewable 3+3)")
     )
 
+    chf_rate = get_eur_to_chf_rate() if country == "CH" else None
+    monthly_chf = round(monthly_retainer_eur * chf_rate, 2) if chf_rate else None
+    total_chf = round(total_proposal_price * chf_rate, 2) if chf_rate else None
+
     if lang == "ES":
         sub_t = _deterministic_translate_pt_text(substrate, "ES")
         chl_t = _deterministic_translate_pt_text(challenge, "ES")
@@ -381,6 +551,8 @@ def _build_native_defaults(
                 f" Inversión estimada (Índice Big Mac {country}: {big_mac_multiplier:.2f}x): "
                 f"€{monthly_retainer_eur:,.2f}/mes · Total: €{total_proposal_price:,.2f} + IVA."
             )
+            if country == "CH" and monthly_chf is not None and total_chf is not None:
+                retainer_text += f" Equivalencia indicativa CHF: ~CHF {monthly_chf:,.2f}/mes · Total ~CHF {total_chf:,.2f}."
             if country == "PT":
                 retainer_text += f" Crédito fiscal SIFIDE II (82,5%): -€{tax_credit:,.2f} · Coste neto: €{net_cost_for_client:,.2f}."
         else:
@@ -420,6 +592,8 @@ def _build_native_defaults(
                 f" Estimated investment (Big Mac Index {country}: {big_mac_multiplier:.2f}x): "
                 f"€{monthly_retainer_eur:,.2f}/month · Total: €{total_proposal_price:,.2f} + VAT."
             )
+            if country == "CH" and monthly_chf is not None and total_chf is not None:
+                retainer_text += f" Indicative CHF equivalent: ~CHF {monthly_chf:,.2f}/month · Total ~CHF {total_chf:,.2f}."
             if country == "PT":
                 retainer_text += f" SIFIDE II tax credit (82.5%): -€{tax_credit:,.2f} · Net client cost: €{net_cost_for_client:,.2f}."
         else:
@@ -455,6 +629,8 @@ def _build_native_defaults(
                 f" Investimento estimado (Índice Big Mac {country}: {big_mac_multiplier:.2f}x): "
                 f"€{monthly_retainer_eur:,.2f}/mês · Total: €{total_proposal_price:,.2f} + IVA."
             )
+            if country == "CH" and monthly_chf is not None and total_chf is not None:
+                retainer_text += f" Equivalência indicativa CHF: ~CHF {monthly_chf:,.2f}/mês · Total ~CHF {total_chf:,.2f}."
             if country == "PT":
                 retainer_text += f" Crédito fiscal SIFIDE II (82,5%): -€{tax_credit:,.2f} · Custo líquido: €{net_cost_for_client:,.2f}."
         else:
@@ -505,15 +681,40 @@ def generate_multilingual_proposal_content(
     retainer_res: Dict[str, Any],
     use_llm_translation: bool = True,
     tipo_dor_lead: Optional[str] = None,
+    is_open_innovation: bool = False,
+    open_innovation_challenge: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Gera o pacote completo da proposta técnica e comercial no idioma selecionado ('PT', 'ES', 'EN'),
     com adaptação técnica integral, enquadramento fiscal rigoroso do país, nota RGPD/LSSI-CE
     e aplicação estrita da regra '1.º Contacto sem Preço'.
+
+    Quando `is_open_innovation=True` (ou existe desafio público associado), abre a proposta/minuta
+    diretamente em modo "Resposta ao Desafio de Inovação Aberta: [Título]" (PT/ES/EN) em vez de
+    prospeção fria, sinalizando o desbloqueio legítimo B2B mesmo em países de opt-in estrito (CH/DE).
     """
+    iso_code = normalize_iso_country_code(country)
     c_code = normalize_country(country)
-    lang = normalize_proposal_language(language, c_code)
+    lang = normalize_proposal_language(language, iso_code)
     rep = report_data if isinstance(report_data, dict) else {}
+
+    oi_challenge = open_innovation_challenge if isinstance(open_innovation_challenge, dict) else None
+    if not oi_challenge and isinstance(rep.get("open_innovation_context"), dict) and rep["open_innovation_context"].get("active"):
+        oi_challenge = rep["open_innovation_context"]
+    oi_active = bool(is_open_innovation) or bool(oi_challenge)
+    oi_title = str((oi_challenge or {}).get("title") or challenge or "Desafio de Inovação Aberta").strip()
+    oi_source = str((oi_challenge or {}).get("source_name") or "").strip()
+    oi_url = str((oi_challenge or {}).get("source_url") or "").strip()
+    oi_excerpt = str((oi_challenge or {}).get("excerpt") or "").strip()
+
+    if oi_active:
+        oi_subject = {
+            "PT": f"Resposta ao Desafio de Inovação Aberta: {oi_title}",
+            "ES": f"Respuesta al Reto de Innovación Abierta: {oi_title}",
+            "EN": f"Response to Open Innovation Challenge: {oi_title}",
+        }[lang]
+    else:
+        oi_subject = ""
 
     raw_exec_summary = str(rep.get("executive_summary") or "").strip()
     raw_formulations: List[Dict[str, Any]] = []
@@ -569,7 +770,49 @@ def generate_multilingual_proposal_content(
         raw_exec_summary=raw_exec_summary,
     )
 
-    if tipo_dor_lead:
+    if oi_active:
+        src_ref = f" ({oi_source})" if oi_source else ""
+        url_ref = f" [{oi_url}]" if oi_url else ""
+        ex_ref = f" Contexto técnico do chamamento: {oi_excerpt[:260]}." if oi_excerpt else ""
+        if lang == "ES":
+            sub_t = _deterministic_translate_pt_text(substrate or "sustrato industrial", "ES")
+            ex_es = f" Contexto técnico de la convocatoria: {oi_excerpt[:260]}." if oi_excerpt else ""
+            sections["commercial_outreach_narrative"] = (
+                f"{oi_subject}\n\n"
+                f"Estimado equipo de Innovación Abierta e I+D de {company_name}, nos dirigimos a ustedes en respuesta "
+                f"directa a su convocatoria pública '{oi_title}'{src_ref}{url_ref}. "
+                f"Como laboratorio independiente de química aplicada y ciencia de materiales, Science 351 ha estructurado "
+                f"una propuesta técnica directa sobre {sub_t} ({directive or 'PPWR'}) orientada a responder a este reto "
+                f"con prototipado en laboratorio (TRL 4–7) y transferencia del 100% de la propiedad intelectual al cliente.{ex_es} "
+                f"Al tratarse de una respuesta directa a un reto público de Innovación Abierta, este contacto B2B es "
+                f"legítimo incluso en jurisdicciones de opt-in estricto (CH UWG Art. 3(1)(o) / DE UWG §7)."
+            )
+        elif lang == "EN":
+            sub_t = _deterministic_translate_pt_text(substrate or "industrial substrate", "EN")
+            ex_en = f" Technical challenge scope: {oi_excerpt[:260]}." if oi_excerpt else ""
+            sections["commercial_outreach_narrative"] = (
+                f"{oi_subject}\n\n"
+                f"Dear {company_name} Open Innovation & R&D team, we are writing in direct response to your public "
+                f"Open Innovation call '{oi_title}'{src_ref}{url_ref}. "
+                f"As an independent applied chemistry and materials science R&D laboratory, Science 351 has prepared "
+                f"a targeted technical pathway on {sub_t} ({directive or 'PPWR'}) designed to directly address your "
+                f"published challenge from bench formulation through pilot validation (TRL 4–7) with 100% exclusive client IP.{ex_en} "
+                f"Because this is a direct response to a public Open Innovation challenge, direct B2B outreach is "
+                f"legitimate even in strict opt-in jurisdictions (CH UWG Art. 3(1)(o) / DE UWG §7)."
+            )
+        else:
+            sections["commercial_outreach_narrative"] = (
+                f"{oi_subject}\n\n"
+                f"Exma. Equipa de Inovação Aberta e I&D da {company_name}, contactamos em resposta direta ao vosso "
+                f"chamamento público '{oi_title}'{src_ref}{url_ref}. "
+                f"A Science 351 (laboratório independente de I&D em química aplicada e ciência de materiais) preparou "
+                f"uma proposta formulativa dedicada sobre {substrate or 'substrato industrial'} ({directive or 'PPWR'}) "
+                f"para responder diretamente aos requisitos técnicos deste desafio (TRL 4–7), com 100% de propriedade "
+                f"intelectual exclusiva do cliente.{ex_ref} "
+                f"Por constituir resposta direta a um desafio público de Inovação Aberta, esta abordagem B2B é "
+                f"legítima mesmo em jurisdições de opt-in estrito (CH UWG Art. 3(1)(o) / DE UWG §7)."
+            )
+    elif tipo_dor_lead:
         try:
             from lead_discovery.pain_maturity import get_commercial_approach_profile
 
@@ -606,8 +849,13 @@ def generate_multilingual_proposal_content(
                     sections[k] = translated[k]
             translation_mode = f"gemini_native_{lang.lower()}"
 
-    fiscal_text = get_localized_fiscal_text(c_code, lang)
-    compliance_loc = get_localized_compliance_notice(c_code, lang)
+    fiscal_text = get_localized_fiscal_text(iso_code, lang)
+    compliance_loc = get_localized_compliance_notice(
+        iso_code,
+        lang,
+        is_open_innovation=oi_active,
+        challenge_title=oi_title if oi_active else "",
+    )
     fto_disclaimer = get_fto_legal_disclaimer(lang)
     patent_fto = (report_data or {}).get("patent_fto_assessment") if isinstance(report_data, dict) else None
     ip_fto_lines: List[str] = []
@@ -633,10 +881,25 @@ def generate_multilingual_proposal_content(
         sections["executive_summary"] = _strip_monetary_mentions(sections["executive_summary"], lang)
         sections["retainer_summary"] = _strip_monetary_mentions(sections["retainer_summary"], lang)
 
+    doc_title_pt = (
+        f"RESPOSTA AO DESAFIO DE INOVAÇÃO ABERTA: {oi_title} — SCIENCE 351 ({company_name})"
+        if oi_active
+        else f"PROPOSTA TÉCNICA E COMERCIAL — SCIENCE 351 ({company_name})"
+    )
+    doc_title_es = (
+        f"RESPUESTA AL RETO DE INNOVACIÓN ABIERTA: {oi_title} — SCIENCE 351 ({company_name})"
+        if oi_active
+        else f"PROPUESTA TÉCNICA Y COMERCIAL — SCIENCE 351 ({company_name})"
+    )
+    doc_title_en = (
+        f"RESPONSE TO OPEN INNOVATION CHALLENGE: {oi_title} — SCIENCE 351 ({company_name})"
+        if oi_active
+        else f"TECHNICAL & COMMERCIAL PROPOSAL — SCIENCE 351 ({company_name})"
+    )
     headers = {
         "PT": (
-            f"PROPOSTA TÉCNICA E COMERCIAL — SCIENCE 351 ({company_name})",
-            "1. ABORDAGEM COMERCIAL",
+            doc_title_pt,
+            "1. RESPOSTA AO DESAFIO DE INOVAÇÃO ABERTA" if oi_active else "1. ABORDAGEM COMERCIAL",
             "2. RESUMO EXECUTIVO CIENTÍFICO",
             "3. FORMULAÇÕES PROPOSTAS",
             "4. ENSAIOS LABORATORIAIS SUGERIDOS",
@@ -646,8 +909,8 @@ def generate_multilingual_proposal_content(
             "8. CONFORMIDADE LEGAL & OPT-OUT",
         ),
         "ES": (
-            f"PROPUESTA TÉCNICA Y COMERCIAL — SCIENCE 351 ({company_name})",
-            "1. ENFOQUE COMERCIAL",
+            doc_title_es,
+            "1. RESPUESTA AL RETO DE INNOVACIÓN ABIERTA" if oi_active else "1. ENFOQUE COMERCIAL",
             "2. RESUMEN EJECUTIVO CIENTÍFICO",
             "3. FORMULACIONES PROPUESTAS",
             "4. ENSAYOS DE LABORATORIO SUGERIDOS",
@@ -657,8 +920,8 @@ def generate_multilingual_proposal_content(
             "8. CUMPLIMIENTO LEGAL Y OPT-OUT",
         ),
         "EN": (
-            f"TECHNICAL & COMMERCIAL PROPOSAL — SCIENCE 351 ({company_name})",
-            "1. COMMERCIAL APPROACH",
+            doc_title_en,
+            "1. RESPONSE TO OPEN INNOVATION CHALLENGE" if oi_active else "1. COMMERCIAL APPROACH",
             "2. SCIENTIFIC EXECUTIVE SUMMARY",
             "3. PROPOSED FORMULATIONS",
             "4. SUGGESTED LABORATORY TESTS",
@@ -722,6 +985,11 @@ def generate_multilingual_proposal_content(
         "proposal_language": lang,
         "proposal_language_label": LANGUAGE_LABELS[lang],
         "translation_mode": translation_mode,
+        "proposal_mode": "open_innovation_response" if oi_active else "standard_outreach",
+        "is_open_innovation": oi_active,
+        "open_innovation_challenge": oi_challenge,
+        "subject_line": oi_subject,
+        "direct_contact_unlocked": bool(oi_active),
         "first_contact_no_price": first_contact_no_price,
         "commercial_outreach_narrative": sections["commercial_outreach_narrative"],
         "executive_summary": sections["executive_summary"],

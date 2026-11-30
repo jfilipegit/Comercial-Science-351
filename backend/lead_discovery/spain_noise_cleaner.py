@@ -84,6 +84,7 @@ ES_BLACKLIST_MEDIA_AND_DIRECTORIES = (
 
 # 2. Universidades, centros tecnológicos, clústeres, associações e organismos públicos
 ES_BLACKLIST_INSTITUTIONS = (
+    "packnet.es", "packnet",
     "usc.es", "uvigo.es", "udc.es", "uji.es", "umh.es", "upv.es", "uv.es", "ua.es",
     "ub.edu", "uab.cat", "upc.edu", "upf.edu", "udg.edu", "urv.cat", "ucm.es",
     "upm.es", "uam.es", "uc3m.es", "urjc.es", "uah.es", "usal.es", "uva.es", "ubu.es",

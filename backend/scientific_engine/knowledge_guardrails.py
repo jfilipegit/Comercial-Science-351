@@ -1178,7 +1178,15 @@ def classify_validation_regime(
 
 def _collect_active_text_fragments(
     obj: Any,
-    skip_keys: Tuple[str, ...] = ("rejected_candidates", "validation_coherence", "blocked_literature_terms"),
+    skip_keys: Tuple[str, ...] = (
+        "rejected_candidates",
+        "rejected_hypotheses",
+        "validation_coherence",
+        "blocked_literature_terms",
+        "regulatory_screening",
+        "nist_thermochemistry",
+        "patent_fto_assessment",
+    ),
     path: str = "",
 ) -> List[Tuple[str, str]]:
     """Recolhe pares (path, texto) de um relatório excluindo logs de rejeição e metadados de bloqueio."""
@@ -1330,14 +1338,203 @@ def validate_synthesis_coherence(
     }
 
 
+# Filtro Regulatório Ativo Global ECHA (SVHC / Anexo XVII) + EFSA OpenFoodTox (Reg. UE 10/2011 & 1935/2004)
+ACTIVE_ECHA_EFSA_BANNED_CLASSES: Tuple[Dict[str, Any], ...] = (
+    {
+        "code": "echa_pfas",
+        "label": "PFAS (ECHA / REACH Anexo XVII / PPWR Art. 5)",
+        "terms": (
+            "pfas", "pfoa", "pfos", "pfhxa", "pfbs", "pfna", "pfda", "genx", "hfpo-da",
+            "ptfe", "pvdf", "perfluoro", "polyfluoro", "fluoroalkyl", "fluorosurfactant", "fluoropolymer",
+        ),
+        "reason": "Bloqueio ativo ECHA/EFSA: substância PFAS proibida (REACH Anexo XVII / PPWR Art. 5.º).",
+    },
+    {
+        "code": "echa_d4_d5_d6",
+        "label": "Siloxanos Cíclicos D4/D5/D6 (ECHA SVHC / REACH Entrada 70)",
+        "terms": (
+            "d4", "d5", "d6", "octamethylcyclotetrasiloxane", "decamethylcyclopentasiloxane",
+            "dodecamethylcyclohexasiloxane", "cyclotetrasiloxane", "cyclopentasiloxane",
+            "cyclohexasiloxane", "cyclomethicone",
+        ),
+        "reason": "Bloqueio ativo ECHA/EFSA: siloxano cíclico D4/D5/D6 listado como SVHC PBT/vPvB (REACH Anexo XVII Entrada 70).",
+    },
+    {
+        "code": "echa_cmr_h360_h361",
+        "label": "Substâncias CMR H360/H361 (ECHA SVHC / CLP / EFSA)",
+        "terms": (
+            "h360", "h361", "boric acid", "disodium tetraborate", "nmp", "n-methyl-2-pyrrolidone",
+            "dmf", "dimethylformamide", "dmac", "dimethylacetamide", "formaldehyde", "benzene",
+            "dibutyltin", "cobalt dichloride", "lilial", "butylphenyl methylpropional",
+            "2-ethylhexanoic acid", "acrylamide", "ethylene oxide",
+        ),
+        "reason": "Bloqueio ativo ECHA/EFSA: substância CMR (H360/H361 ou equivalente SVHC) incompatível com formulações seguras.",
+    },
+    {
+        "code": "echa_phthalates",
+        "label": "Ftalatos Restritos (ECHA SVHC / REACH Entradas 51-52 / EFSA 10/2011)",
+        "terms": (
+            "dehp", "dbp", "bbp", "dibp", "dinp", "didp", "dnhp",
+            "bis(2-ethylhexyl) phthalate", "di(2-ethylhexyl) phthalate", "dibutyl phthalate",
+            "benzyl butyl phthalate", "diisobutyl phthalate",
+        ),
+        "reason": "Bloqueio ativo ECHA/EFSA: ftalato restrito (REACH Anexo XVII Entradas 51-52 / Reg. UE 10/2011).",
+    },
+    {
+        "code": "echa_efsa_bpa",
+        "label": "Bisfenol A e Análogos (ECHA SVHC Entrada 66 / EFSA 2023)",
+        "terms": ("bisphenol a", "bpa", "bisphenol s", "bps", "bisphenol f", "bpf", "badge"),
+        "reason": "Bloqueio ativo ECHA/EFSA: Bisfenol A ou substituição lamentável BPS/BPF/BADGE restrita sob SVHC e EFSA.",
+    },
+    {
+        "code": "echa_microplastics_78",
+        "label": "Microplásticos Sintéticos (REACH Anexo XVII Entrada 78)",
+        "terms": (
+            "polyethylene microbead", "polypropylene microbead", "pmma microbead",
+            "polymethyl methacrylate microbead", "nylon-12", "polyurethane microbead",
+            "acrylic microplastic", "synthetic polymer microparticles", "microplástico acrílico",
+        ),
+        "reason": "Bloqueio ativo ECHA: micropartícula polimérica sintética proibida pelo REACH Anexo XVII Entrada 78.",
+    },
+)
+
+
+def _match_active_banned_term(term: str, text_low: str) -> bool:
+    if len(term) <= 4:
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text_low))
+    return term in text_low
+
+
+def evaluate_active_regulatory_filter(
+    agents: List[str],
+    problem_context: str = "",
+    pubchem_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    echa_screening: Optional[Dict[str, Any]] = None,
+    efsa_screening: Optional[Dict[str, Any]] = None,
+    sector_regime: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Filtro regulatório ativo ECHA (SVHC / Anexo XVII) + EFSA OpenFoodTox (Reg. UE 10/2011 & 1935/2004).
+    Bloqueia ativamente candidatos com PFAS, D4/D5/D6, CMR H360/H361, ftalatos restritos, BPA ou microplásticos Entrada 78.
+    """
+    pubchem_map = pubchem_map or {}
+    echa_results = (echa_screening or {}).get("results") if isinstance(echa_screening, dict) else {}
+    if not isinstance(echa_results, dict):
+        echa_results = {}
+    efsa_results = (efsa_screening or {}).get("results") if isinstance(efsa_screening, dict) else {}
+    if not isinstance(efsa_results, dict):
+        efsa_results = {}
+
+    process_rules = (sector_regime or {}).get("process_rules") or {}
+    exempt_cmr = {x.lower() for x in process_rules.get("exempt_cmr_agents", [])}
+    ctx_low = (problem_context or "").lower()
+    is_fcm_context = any(
+        k in ctx_low
+        for k in ("alimentar", "food", "1935/2004", "10/2011", "ppwr", "embalag", "packaging", "takeaway", "efsa")
+    )
+
+    blocked_reasons: List[str] = []
+    warnings: List[str] = []
+    blocked_agents: List[str] = []
+    echa_flags: List[str] = []
+    efsa_flags: List[str] = []
+
+    for ag in agents or []:
+        ag_low = str(ag or "").strip().lower()
+        if not ag_low:
+            continue
+
+        # Proteção explícita para sílica amorfa (SiO2) no Setor 4 / quando permitido
+        if process_rules.get("allow_amorphous_silica") and (
+            ag_low in exempt_cmr or "silicon dioxide" in ag_low or "amorphous silica" in ag_low or ag_low in ("silica", "sio2", "sílica")
+        ):
+            continue
+
+        ag_blocked = False
+
+        # 1) Resultados ativos do conector ECHA
+        echa_rec = echa_results.get(ag) or echa_results.get(ag_low)
+        if isinstance(echa_rec, dict) and echa_rec.get("blocked"):
+            ag_blocked = True
+            for r in echa_rec.get("reasons") or []:
+                if r not in blocked_reasons:
+                    blocked_reasons.append(r)
+            for cat in echa_rec.get("categories") or []:
+                flag = f"{ag}:{cat}"
+                if flag not in echa_flags:
+                    echa_flags.append(flag)
+
+        # 2) Resultados ativos do conector EFSA OpenFoodTox
+        efsa_rec = efsa_results.get(ag) or efsa_results.get(ag_low)
+        if isinstance(efsa_rec, dict) and efsa_rec.get("blocked"):
+            efsa_cats = list(efsa_rec.get("categories") or [])
+            hard_efsa = any(
+                c in ("PFAS_FOOD_CONTACT", "SILOXANES_D4_D5_D6_FCM", "CMR_H360_H361_FCM", "BISPHENOL_FCM_BAN", "PHTHALATES_FCM", "EFSA_OPENFOODTOX_API_RESTRICTED")
+                for c in efsa_cats
+            )
+            if is_fcm_context or hard_efsa:
+                ag_blocked = True
+                for r in efsa_rec.get("reasons") or []:
+                    if r not in blocked_reasons:
+                        blocked_reasons.append(r)
+                for cat in efsa_cats:
+                    flag = f"{ag}:{cat}"
+                    if flag not in efsa_flags:
+                        efsa_flags.append(flag)
+            else:
+                for r in efsa_rec.get("reasons") or []:
+                    if r not in warnings:
+                        warnings.append(r)
+
+        # 3) Verificação determinística direta (garante bloqueio mesmo sem pré-consulta aos conectores)
+        for rule in ACTIVE_ECHA_EFSA_BANNED_CLASSES:
+            if any(_match_active_banned_term(t, ag_low) for t in rule["terms"]):
+                ag_blocked = True
+                msg = f"[{rule['code']}] Agente '{ag}': {rule['reason']}"
+                if msg not in blocked_reasons:
+                    blocked_reasons.append(msg)
+                flag = f"{ag}:{rule['code']}"
+                if flag not in echa_flags:
+                    echa_flags.append(flag)
+
+        # 4) Verificação ativa de frases GHS CMR H360 / H361 (PubChem GHS)
+        pc = pubchem_map.get(ag) or pubchem_map.get(ag_low) or {}
+        h_codes = [str(h).strip().upper() for h in ((pc.get("ghs") or {}).get("h_codes") or []) if h]
+        cmr_h = [h for h in h_codes if h.startswith(("H360", "H361"))]
+        if cmr_h:
+            ag_blocked = True
+            msg = f"[echa_cmr_h360_h361] Agente '{ag}' bloqueado pelo filtro ativo ECHA/EFSA por classificação CMR ({', '.join(sorted(set(cmr_h)))})."
+            if msg not in blocked_reasons:
+                blocked_reasons.append(msg)
+            flag = f"{ag}:CMR_{'_'.join(sorted(set(cmr_h)))}"
+            if flag not in echa_flags:
+                echa_flags.append(flag)
+
+        if ag_blocked and ag not in blocked_agents:
+            blocked_agents.append(ag)
+
+    return {
+        "compliant": len(blocked_reasons) == 0,
+        "blocked_reasons": blocked_reasons,
+        "warnings": warnings,
+        "blocked_agents": blocked_agents,
+        "echa_flags": echa_flags,
+        "efsa_flags": efsa_flags,
+        "providers_enforced": ["echa_reach", "efsa_openfoodtox"],
+    }
+
+
 def evaluate_sector_chemical_compliance(
     agents: List[str],
     sector_regime: Dict[str, Any],
     pubchem_map: Optional[Dict[str, Dict[str, Any]]] = None,
     process_context: str = "",
+    echa_screening: Optional[Dict[str, Any]] = None,
+    efsa_screening: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Avalia regras químicas setoriais explícitas:
+    Avalia regras químicas setoriais explícitas + filtro regulatório ativo ECHA/EFSA:
+    - Filtro ativo ECHA/EFSA: bloqueia PFAS, D4/D5/D6, CMR H360/H361, ftalatos restritos, BPA e microplásticos Entrada 78.
     - Setor 4 (Calçado/Borrachas): NÃO bloqueia sílica amorfa (SiO2) como risco CMR crítico.
     - Setor 6 (Cosmética/Detergentes): bloqueia ingredientes com sinal GHS 'Danger' e H360/H361/H370/H372, além de D4/D5/D6.
     - Setor 2 (Têxteis): bloqueia DMF, isocianatos livres e ceras alimentares de papel.
@@ -1352,6 +1549,18 @@ def evaluate_sector_chemical_compliance(
     blocked_reasons: List[str] = []
     warnings: List[str] = []
     exempted_agents: List[str] = []
+
+    # Filtro regulatório ativo global ECHA (SVHC / Anexo XVII) + EFSA OpenFoodTox
+    active_reg = evaluate_active_regulatory_filter(
+        agents=agents,
+        problem_context=process_context,
+        pubchem_map=pubchem_map,
+        echa_screening=echa_screening,
+        efsa_screening=efsa_screening,
+        sector_regime=sector_regime,
+    )
+    blocked_reasons.extend(active_reg.get("blocked_reasons") or [])
+    warnings.extend(active_reg.get("warnings") or [])
 
     for ag in agents:
         ag_low = ag.lower().strip()
@@ -1372,18 +1581,18 @@ def evaluate_sector_chemical_compliance(
         if sector_key == "sector_6_cosmetics_detergents" and blocked_h_codes:
             matched_h = [h for h in h_codes if any(h.startswith(code) for code in blocked_h_codes)]
             if signal == "Danger" and matched_h:
-                blocked_reasons.append(
-                    f"Setor 6 (Cosmética/Detergentes): '{ag}' bloqueado por GHS 'Danger' com toxicidade reprodutiva/sistémica ({', '.join(matched_h)})."
-                )
+                msg = f"Setor 6 (Cosmética/Detergentes): '{ag}' bloqueado por GHS 'Danger' com toxicidade reprodutiva/sistémica ({', '.join(matched_h)})."
+                if msg not in blocked_reasons:
+                    blocked_reasons.append(msg)
             elif matched_h:
-                blocked_reasons.append(
-                    f"Setor 6 (Cosmética/Detergentes): '{ag}' sinalizado com frases críticas ({', '.join(matched_h)})."
-                )
+                msg = f"Setor 6 (Cosmética/Detergentes): '{ag}' sinalizado com frases críticas ({', '.join(matched_h)})."
+                if msg not in blocked_reasons:
+                    blocked_reasons.append(msg)
             for sil in process_rules.get("ban_cyclic_siloxanes", []):
                 if re.search(rf"(?<![a-z0-9]){re.escape(sil)}(?![a-z0-9])", ag_low):
-                    blocked_reasons.append(
-                        f"Setor 6 (REACH Entrada 78 / ECHA): siloxano cíclico restrito '{ag}' bloqueado."
-                    )
+                    msg = f"Setor 6 (REACH Entrada 78 / ECHA): siloxano cíclico restrito '{ag}' bloqueado."
+                    if msg not in blocked_reasons:
+                        blocked_reasons.append(msg)
                     break
 
     # Setor 3: alerta/bloqueio térmico extrusão >200 °C vs coating pós-extrusão
@@ -1411,6 +1620,8 @@ def evaluate_sector_chemical_compliance(
         "blocked_reasons": blocked_reasons,
         "warnings": warnings,
         "exempted_cmr_agents": exempted_agents,
+        "echa_flags": active_reg.get("echa_flags") or [],
+        "efsa_flags": active_reg.get("efsa_flags") or [],
     }
 
 
@@ -1458,7 +1669,7 @@ def check_regulatory_conflicts(text: str, problem_context: str) -> List[str]:
     violations: List[str] = []
 
     neg_prefixes = (
-        "sem ", "livre de ", "livres de ", "isento de ", "isenta de ", "isentos de ", "isentas de ",
+        "sem ", "zero ", "livre de ", "livres de ", "isento de ", "isenta de ", "isentos de ", "isentas de ",
         "free of ", "free from ", "without ", "non-", "não contém ", "ausência de ", "absence of ",
         "substituição de ", "substituir ", "eliminação de ", "eliminar ",
         "alternativa ao ", "alternativas ao ", "replacing ", "replacement of ",
@@ -1477,6 +1688,22 @@ def check_regulatory_conflicts(text: str, problem_context: str) -> List[str]:
                         continue
                     violations.append(f"[{rule_name}] Menção a '{banned}': {rule['reason']}")
                     break
+
+    # Filtro ativo incondicional ECHA/EFSA: PFAS, D4/D5/D6 e CMR H360/H361 são sempre bloqueados quando não negados
+    for active_rule in ACTIVE_ECHA_EFSA_BANNED_CLASSES[:3]:
+        for banned in active_rule["terms"]:
+            pattern = rf"(?<![a-z0-9]){re.escape(banned)}(?![a-z0-9])"
+            for m in re.finditer(pattern, low_candidate):
+                ctx_before = low_candidate[max(0, m.start() - 48):m.start()]
+                ctx_after = low_candidate[m.end():min(len(low_candidate), m.end() + 14)]
+                if ctx_after.startswith("-free") or ctx_after.startswith("-ni"):
+                    continue
+                if any(neg in ctx_before for neg in neg_prefixes):
+                    continue
+                msg = f"[{active_rule['code']}] Menção a '{banned}': {active_rule['reason']}"
+                if msg not in violations:
+                    violations.append(msg)
+                break
     return violations
 
 

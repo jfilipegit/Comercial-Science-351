@@ -44,6 +44,7 @@ export function App() {
   const [selectedQualification, setSelectedQualification] = useState('');
   const [selectedSignalOrigin, setSelectedSignalOrigin] = useState('');
   const [selectedPainMaturity, setSelectedPainMaturity] = useState<'' | 'Dor Explícita' | 'I&D Ativo / Histórico' | 'Pressão Regulatória'>('');
+  const [openInnovationOnly, setOpenInnovationOnly] = useState(false);
   const [missingDmOnly, setMissingDmOnly] = useState(false);
   const [viewMode, setViewMode] = useState<'table' | 'kanban'>('table');
   const [isScanning, setIsScanning] = useState(false);
@@ -91,12 +92,14 @@ export function App() {
   const painMaturityCounts = useMemo(() => {
     const counts = {
       all: leads.length,
+      openInnovation: 0,
       'Dor Explícita': 0,
       'I&D Ativo / Histórico': 0,
       'Pressão Regulatória': 0,
     };
     for (const l of leads) {
-      const k = (l.tipo_dor_lead || 'Pressão Regulatória') as keyof typeof counts;
+      if (l.is_open_innovation) counts.openInnovation += 1;
+      const k = (l.tipo_dor_lead || 'Pressão Regulatória') as 'Dor Explícita' | 'I&D Ativo / Histórico' | 'Pressão Regulatória';
       if (k in counts) counts[k] += 1;
       else counts['Pressão Regulatória'] += 1;
     }
@@ -104,9 +107,15 @@ export function App() {
   }, [leads]);
 
   const displayedLeads = useMemo(() => {
-    if (!selectedPainMaturity) return leads;
-    return leads.filter((l) => (l.tipo_dor_lead || 'Pressão Regulatória') === selectedPainMaturity);
-  }, [leads, selectedPainMaturity]);
+    let base = leads;
+    if (openInnovationOnly) {
+      base = base.filter((l) => Boolean(l.is_open_innovation));
+    }
+    if (selectedPainMaturity) {
+      base = base.filter((l) => (l.tipo_dor_lead || 'Pressão Regulatória') === selectedPainMaturity);
+    }
+    return base;
+  }, [leads, selectedPainMaturity, openInnovationOnly]);
 
   const filteredMetrics = useMemo(() => {
     const total = displayedLeads.length;
@@ -238,6 +247,7 @@ export function App() {
           country: selectedCountry,
           signal_origin: selectedSignalOrigin,
           tipo_dor_lead: selectedPainMaturity || undefined,
+          open_innovation: openInnovationOnly ? '1' : undefined,
           search: searchTerm,
           missing_dm: missingDmOnly ? '1' : undefined,
         },
@@ -640,6 +650,8 @@ export function App() {
               <FileCheck size={13} color="#1724A9" />{' '}
               {selectedCountry === 'ES'
                 ? 'Enquadramento Art. 35 LIS (ES)'
+                : selectedCountry === 'CH'
+                ? 'Enquadramento Bilateral CH (Innosuisse + ANI / Eurostars)'
                 : selectedCountry === 'PT'
                 ? 'Simulação fiscal SIFIDE II (PT)'
                 : 'Enquadramento fiscal multi-país'}
@@ -714,11 +726,12 @@ export function App() {
             className="crm-filter-control"
             value={selectedCountry}
             onChange={(e) => setSelectedCountry(e.target.value)}
-            style={{ width: '96px', flexShrink: 0, height: '34px', fontSize: '0.74rem', padding: '0.3rem 0.35rem' }}
+            style={{ width: '108px', flexShrink: 0, height: '34px', fontSize: '0.74rem', padding: '0.3rem 0.35rem' }}
           >
             <option value="">Países</option>
             <option value="PT">Portugal ({stats?.by_country?.PT ?? 0})</option>
             <option value="ES">Espanha ({stats?.by_country?.ES ?? 0})</option>
+            <option value="CH">Suíça ({stats?.by_country?.CH ?? 0})</option>
           </select>
 
           <select
@@ -887,6 +900,31 @@ export function App() {
               </button>
             );
           })}
+          <button
+            type="button"
+            onClick={() => {
+              setOpenInnovationOnly((prev) => !prev);
+              setVisibleRowLimit(60);
+            }}
+            title="Filtrar apenas leads com Desafio de Inovação Aberta Ativo"
+            style={{
+              fontSize: '0.72rem',
+              fontWeight: 700,
+              padding: '0.26rem 0.68rem',
+              borderRadius: '2px',
+              border: openInnovationOnly ? '1.5px solid #6D28D9' : '1px solid #DDD6FE',
+              backgroundColor: openInnovationOnly ? '#6D28D9' : '#F5F3FF',
+              color: openInnovationOnly ? '#FFFFFF' : '#6D28D9',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.3rem',
+              transition: 'all 0.15s',
+            }}
+          >
+            🚀 Inovação Aberta ({painMaturityCounts.openInnovation})
+            {openInnovationOnly && <X size={11} />}
+          </button>
         </div>
 
         {/* Table View (Carregamento Progressivo Contínuo · Science351.pt) */}
@@ -961,6 +999,23 @@ export function App() {
                             </span>
                           );
                         })()}
+                        {l.is_open_innovation && (
+                          <span
+                            title={l.open_innovation_challenge?.title || 'Desafio de Inovação Aberta Ativo'}
+                            style={{
+                              fontSize: '0.62rem',
+                              fontWeight: 800,
+                              padding: '0.08rem 0.42rem',
+                              borderRadius: '2px',
+                              whiteSpace: 'nowrap',
+                              backgroundColor: '#F5F3FF',
+                              color: '#6D28D9',
+                              border: '1px solid #C4B5FD',
+                            }}
+                          >
+                            🚀 Inovação Aberta
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '0.15rem' }}>{l.city}, {(l.country || 'PT').toUpperCase()} • CAE {l.cae} • Score {l.lead_score}</div>
                       <div style={{ fontSize: '0.72rem', color: '#1724A9', fontWeight: 600, marginTop: '0.2rem', lineHeight: 1.3 }}>
@@ -982,8 +1037,8 @@ export function App() {
                                 fontWeight: 700,
                                 padding: '0.06rem 0.32rem',
                                 borderRadius: '4px',
-                                backgroundColor: pil === 'Emprego' ? '#fef3c7' : pil === 'Notícia' ? '#dcfce7' : pil === 'ESG' ? '#d1fae5' : pil === 'I&D' ? '#e0e7ff' : '#f1f5f9',
-                                color: pil === 'Emprego' ? '#92400e' : pil === 'Notícia' ? '#166534' : pil === 'ESG' ? '#065f46' : pil === 'I&D' ? '#3730a3' : '#475569',
+                                backgroundColor: pil === 'Inovação Aberta' ? '#f5f3ff' : pil === 'Emprego' ? '#fef3c7' : pil === 'Notícia' ? '#dcfce7' : pil === 'ESG' ? '#d1fae5' : pil === 'I&D' ? '#e0e7ff' : '#f1f5f9',
+                                color: pil === 'Inovação Aberta' ? '#6d28d9' : pil === 'Emprego' ? '#92400e' : pil === 'Notícia' ? '#166534' : pil === 'ESG' ? '#065f46' : pil === 'I&D' ? '#3730a3' : '#475569',
                               }}
                             >
                               {pil}
@@ -1235,10 +1290,10 @@ export function App() {
                     </td>
                   </tr>
                 ))}
-                {visibleRowLimit < leads.length && (
+                {visibleRowLimit < displayedLeads.length && (
                   <tr>
                     <td colSpan={9} style={{ padding: '0.85rem', textAlign: 'center', fontSize: '0.78rem', color: '#64748b', backgroundColor: '#f8fafc' }}>
-                      A mostrar {visibleLeads.length.toLocaleString('pt-PT')} de {leads.length.toLocaleString('pt-PT')} empresas — continue a fazer scroll para carregar mais.
+                      A mostrar {visibleLeads.length.toLocaleString('pt-PT')} de {displayedLeads.length.toLocaleString('pt-PT')} empresas — continue a fazer scroll para carregar mais.
                     </td>
                   </tr>
                 )}
@@ -1256,7 +1311,7 @@ export function App() {
             paddingBottom: '1rem'
           }}>
             {pipelineStages.map((stage) => {
-              const stageLeads = leads.filter(l => l.status === stage);
+              const stageLeads = displayedLeads.filter(l => l.status === stage);
               return (
                 <div 
                   key={stage}
@@ -1309,7 +1364,14 @@ export function App() {
                             Score {l.lead_score}
                           </span>
                         </div>
-                        <div style={{ fontWeight: 700, fontSize: '0.85rem', color: '#0f172a' }}>{l.company_name}</div>
+                        <div style={{ fontWeight: 700, fontSize: '0.85rem', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.3rem', flexWrap: 'wrap' }}>
+                          {l.company_name}
+                          {l.is_open_innovation && (
+                            <span style={{ fontSize: '0.6rem', fontWeight: 800, backgroundColor: '#F5F3FF', color: '#6D28D9', border: '1px solid #C4B5FD', padding: '0.06rem 0.35rem', borderRadius: '2px' }}>
+                              🚀 Inovação Aberta
+                            </span>
+                          )}
+                        </div>
                         <div style={{ fontSize: '0.75rem', color: '#1d4ed8', fontWeight: 600, marginTop: '0.2rem' }}>
                           {l.contact_name}
                         </div>

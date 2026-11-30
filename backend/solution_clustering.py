@@ -32,7 +32,8 @@ from country_rules import (
     get_tax_incentive_rule,
     normalize_iso_country_code,
 )
-from db_core import get_db_connection
+from db_core import ensure_open_innovation_schema, get_db_connection
+from lead_discovery.pain_maturity import OPEN_INNOVATION_SIGNAL_TYPE, extract_open_innovation_challenge
 from proposal_i18n import (
     generate_multilingual_proposal_content,
     normalize_proposal_language,
@@ -85,11 +86,14 @@ def init_solution_clusters_tables(db_path: Optional[str] = None) -> Dict[str, An
     try:
         if _is_pg(conn):
             c.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS tipo_dor_lead TEXT DEFAULT 'Pressão Regulatória'")
+            c.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS is_open_innovation INTEGER DEFAULT 0")
         else:
             c.execute("PRAGMA table_info(leads)")
             lcols = {r[1] for r in c.fetchall()}
             if lcols and "tipo_dor_lead" not in lcols:
                 c.execute("ALTER TABLE leads ADD COLUMN tipo_dor_lead TEXT DEFAULT 'Pressão Regulatória'")
+            if lcols and "is_open_innovation" not in lcols:
+                c.execute("ALTER TABLE leads ADD COLUMN is_open_innovation INTEGER DEFAULT 0")
     except Exception:
         pass
 
@@ -116,6 +120,7 @@ def init_solution_clusters_tables(db_path: Optional[str] = None) -> Dict[str, An
                 anchor_scientist_notes TEXT DEFAULT '',
                 anchor_validated_at TEXT DEFAULT '',
                 member_count INTEGER DEFAULT 0,
+                open_innovation_count INTEGER DEFAULT 0,
                 avg_similarity_pct REAL DEFAULT 100.0,
                 total_pipeline_value REAL DEFAULT 0.0,
                 total_tax_credit_value REAL DEFAULT 0.0,
@@ -148,6 +153,7 @@ def init_solution_clusters_tables(db_path: Optional[str] = None) -> Dict[str, An
                 estimated_budget REAL DEFAULT 0.0,
                 similarity_pct REAL DEFAULT 100.0,
                 is_anchor INTEGER DEFAULT 0,
+                is_open_innovation INTEGER DEFAULT 0,
                 scientist_validated INTEGER DEFAULT 0,
                 proposal_generated INTEGER DEFAULT 0,
                 {vec_col}
@@ -178,6 +184,7 @@ def init_solution_clusters_tables(db_path: Optional[str] = None) -> Dict[str, An
                 anchor_scientist_notes TEXT DEFAULT '',
                 anchor_validated_at TEXT DEFAULT '',
                 member_count INTEGER DEFAULT 0,
+                open_innovation_count INTEGER DEFAULT 0,
                 avg_similarity_pct REAL DEFAULT 100.0,
                 total_pipeline_value REAL DEFAULT 0.0,
                 total_tax_credit_value REAL DEFAULT 0.0,
@@ -209,6 +216,7 @@ def init_solution_clusters_tables(db_path: Optional[str] = None) -> Dict[str, An
                 estimated_budget REAL DEFAULT 0.0,
                 similarity_pct REAL DEFAULT 100.0,
                 is_anchor INTEGER DEFAULT 0,
+                is_open_innovation INTEGER DEFAULT 0,
                 scientist_validated INTEGER DEFAULT 0,
                 proposal_generated INTEGER DEFAULT 0,
                 embedding_json TEXT DEFAULT '[]',
@@ -217,9 +225,90 @@ def init_solution_clusters_tables(db_path: Optional[str] = None) -> Dict[str, An
             """
         )
 
+    # Migrações idempotentes para tabelas existentes de clusters
+    try:
+        if _is_pg(conn):
+            c.execute("ALTER TABLE solution_clusters ADD COLUMN IF NOT EXISTS open_innovation_count INTEGER DEFAULT 0")
+            c.execute("ALTER TABLE solution_cluster_members ADD COLUMN IF NOT EXISTS is_open_innovation INTEGER DEFAULT 0")
+        else:
+            c.execute("PRAGMA table_info(solution_clusters)")
+            sc_cols = {r[1] for r in c.fetchall()}
+            if sc_cols and "open_innovation_count" not in sc_cols:
+                c.execute("ALTER TABLE solution_clusters ADD COLUMN open_innovation_count INTEGER DEFAULT 0")
+            c.execute("PRAGMA table_info(solution_cluster_members)")
+            scm_cols = {r[1] for r in c.fetchall()}
+            if scm_cols and "is_open_innovation" not in scm_cols:
+                c.execute("ALTER TABLE solution_cluster_members ADD COLUMN is_open_innovation INTEGER DEFAULT 0")
+    except Exception:
+        pass
+
     conn.commit()
     conn.close()
     return {"pgvector_enabled": pgvector_ready}
+
+
+def _load_open_innovation_challenges_map(conn: Any, lead_ids: Optional[List[int]] = None) -> Dict[int, Dict[str, str]]:
+    """Carrega mapa `lead_id -> {title, source_name, source_url, excerpt}` para sinais de Inovação Aberta."""
+    c = conn.cursor()
+    out: Dict[int, Dict[str, str]] = {}
+    try:
+        if lead_ids:
+            clean_ids = [int(x) for x in lead_ids if x is not None]
+            if not clean_ids:
+                return {}
+            placeholders = ",".join("?" for _ in clean_ids)
+            c.execute(
+                f"""
+                SELECT lead_id, signal_type, source_name, title, excerpt, source_url
+                FROM lead_signals
+                WHERE signal_type = ? AND lead_id IN ({placeholders})
+                ORDER BY id DESC
+                """,
+                tuple([OPEN_INNOVATION_SIGNAL_TYPE] + clean_ids),
+            )
+        else:
+            c.execute(
+                """
+                SELECT lead_id, signal_type, source_name, title, excerpt, source_url
+                FROM lead_signals
+                WHERE signal_type = ? AND lead_id IS NOT NULL
+                ORDER BY id DESC
+                """,
+                (OPEN_INNOVATION_SIGNAL_TYPE,),
+            )
+        for r in c.fetchall():
+            lid = int(r["lead_id"])
+            if lid not in out:
+                ch = extract_open_innovation_challenge([dict(r)])
+                if ch:
+                    out[lid] = ch
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    return out
+
+
+def _effective_eprivacy_for_member(iso: str, is_open_innovation: bool) -> Dict[str, Any]:
+    """
+    Aplica exceção legal para Inovação Aberta: responder a um chamamento público desbloqueia
+    contacto direto B2B mesmo em países de opt-in estrito (CH UWG Art. 3(1)(o) / DE UWG §7).
+    """
+    eprivacy = dict(get_eprivacy_channel_rules(iso))
+    if is_open_innovation:
+        eprivacy["open_innovation_direct_unlocked"] = True
+        if not eprivacy.get("cold_email_allowed", True):
+            eprivacy["cold_email_allowed"] = True
+            eprivacy["channel_status"] = (
+                "Desbloqueado — Resposta a Desafio Público de Inovação Aberta "
+                f"({iso} · exceção UWG Art. 3(1)(o) / UWG §7)"
+            )
+            eprivacy["recommended_channel"] = "Resposta Direta ao Desafio (Email Corporativo B2B / Portal Open Innovation)"
+            eprivacy["warning"] = ""
+    else:
+        eprivacy["open_innovation_direct_unlocked"] = False
+    return eprivacy
 
 
 # Mapa de normalização canónica multilíngue (PT/ES/FR/DE -> inglês técnico neutro)
@@ -253,7 +342,7 @@ _CANONICAL_TECH_SYNONYMS: List[Tuple[str, str]] = [
     (r"\b(deslamina\w*|delamina\w*)\b", "delamination"),
     (r"\b(compost[aá]vel|compostable|biodegrad\w*)\b", "compostable"),
     # Remover termos geográficos e leis locais da assinatura de similaridade
-    (r"\b(portugal|espanha|espana|spain|france|franca|germany|alemania|suiza|switzerland|ley\s*7/2022|sifide|lis|pt2030|bdns|perte|cdti)\b", " "),
+    (r"\b(portugal|espanha|espana|spain|france|franca|germany|alemania|suiza|suica|switzerland|schweiz|suisse|ley\s*7/2022|sifide|lis|pt2030|bdns|perte|cdti|innosuisse|aramis|swissreg|staf|rffa|uwg|revfadp)\b", " "),
 ]
 
 
@@ -505,8 +594,10 @@ def _build_cluster_name(route_label: str, target_substrate: str, regulatory_tags
 
 def _extract_solution_items(conn: Any) -> List[Dict[str, Any]]:
     """Extrai todas as soluções normalizadas das Áreas 1, 2 e 3 com representação técnica canónica neutra."""
+    ensure_open_innovation_schema(conn)
     c = conn.cursor()
     items: List[Dict[str, Any]] = []
+    oi_challenges_map = _load_open_innovation_challenges_map(conn)
 
     # Áreas 1 e 2: Leads com último relatório RAG viável ou manual
     c.execute(
@@ -515,6 +606,7 @@ def _extract_solution_items(conn: Any) -> List[Dict[str, Any]]:
                l.substrate_material, l.technical_challenge, l.target_trl,
                l.estimated_budget, l.lead_score, l.scientist_approved,
                l.scientist_name, l.scientist_notes, l.proposal_generated,
+               COALESCE(l.is_open_innovation, 0) AS is_open_innovation,
                fr.feasibility_status, fr.report_json
         FROM leads l
         INNER JOIN (
@@ -525,7 +617,7 @@ def _extract_solution_items(conn: Any) -> List[Dict[str, Any]]:
         ) latest ON latest.lead_id = l.id
         INNER JOIN feasibility_reports fr ON fr.id = latest.max_fr_id
         WHERE fr.feasibility_status LIKE 'VIABLE_CANDIDATES%'
-        ORDER BY l.scientist_approved DESC, l.lead_score DESC, l.id ASC
+        ORDER BY COALESCE(l.is_open_innovation, 0) DESC, l.scientist_approved DESC, l.lead_score DESC, l.id ASC
         """
     )
     for r in c.fetchall():
@@ -574,6 +666,7 @@ def _extract_solution_items(conn: Any) -> List[Dict[str, Any]]:
         )
         emb = _compute_text_embedding(canonical_sig)
 
+        is_oi_item = 1 if (int(d.get("is_open_innovation") or 0) == 1 or int(d["id"]) in oi_challenges_map) else 0
         items.append({
             "item_type": "area2_manual" if is_manual else "area1_viable",
             "lead_id": int(d["id"]),
@@ -600,6 +693,7 @@ def _extract_solution_items(conn: Any) -> List[Dict[str, Any]]:
             "retainer_tier": retainer_tier,
             "estimated_budget": budget,
             "lead_score": int(d.get("lead_score") or 70),
+            "is_open_innovation": is_oi_item,
             "scientist_validated": int(d.get("scientist_approved") or 0),
             "scientist_name": str(d.get("scientist_name") or ""),
             "scientist_notes": str(d.get("scientist_notes") or ""),
@@ -658,6 +752,7 @@ def _extract_solution_items(conn: Any) -> List[Dict[str, Any]]:
                 "retainer_tier": retainer_tier,
                 "estimated_budget": budget,
                 "lead_score": 85,
+                "is_open_innovation": 0,
                 "scientist_validated": 1,
                 "scientist_name": "Equipa Científica Science 351",
                 "scientist_notes": "",
@@ -710,9 +805,54 @@ def rebuild_solution_clusters(
                 "members": [(item, 100.0)],
             })
 
-    # Ordenar por número de empresas DESC e número de países DESC (priorizando clusters multi-país)
+    # Dentro de cada cluster híbrido:
+    # - Mantém unidade técnica (leads Open Innovation permanecem no mesmo cluster multi-país!)
+    # - Ordena leads `is_open_innovation = 1` SEMPRE no topo (`is_open_innovation DESC, lead_score DESC`)
+    # - Prioriza uma lead `is_open_innovation = 1` como Lead-Âncora sugerida
+    # - Calcula `open_innovation_count` por cluster
+    for clu in clusters_work:
+        clu["members"].sort(
+            key=lambda pair: (
+                -int(pair[0].get("is_open_innovation") or 0),
+                -int(pair[0].get("lead_score") or 0),
+                -int(pair[0].get("scientist_validated") or 0),
+                -float(pair[1]),
+            )
+        )
+        # Preferir uma lead real (lead_id != None) com is_open_innovation=1 como Lead-Âncora
+        oi_lead_anchor = next(
+            (pair[0] for pair in clu["members"] if pair[0].get("is_open_innovation") and pair[0].get("lead_id") is not None),
+            None,
+        )
+        if oi_lead_anchor is not None:
+            clu["anchor"] = oi_lead_anchor
+            # Recalcular similaridade em relação à nova Lead-Âncora (mantendo âncora no topo com 100%)
+            new_members: List[Tuple[Dict[str, Any], float]] = []
+            for m, old_sim in clu["members"]:
+                if m is oi_lead_anchor:
+                    new_members.append((m, 100.0))
+                else:
+                    re_sim = max(old_sim, _hybrid_similarity_pct(oi_lead_anchor, m))
+                    new_members.append((m, re_sim))
+            new_members.sort(
+                key=lambda pair: (
+                    0 if pair[0] is oi_lead_anchor else 1,
+                    -int(pair[0].get("is_open_innovation") or 0),
+                    -int(pair[0].get("lead_score") or 0),
+                    -float(pair[1]),
+                )
+            )
+            clu["members"] = new_members
+        else:
+            clu["anchor"] = clu["members"][0][0]
+        clu["open_innovation_count"] = sum(1 for m, _s in clu["members"] if m.get("is_open_innovation"))
+
+    # Ordenar dando bónus prioritário aos clusters com `open_innovation_count > 0`,
+    # depois por nº de empresas, nº de países e valor de pipeline
     clusters_work.sort(
         key=lambda clu: (
+            -(1 if clu["open_innovation_count"] > 0 else 0),
+            -clu["open_innovation_count"],
             -len(clu["members"]),
             -len({m["country"] for m, _s in clu["members"]}),
             -sum(m["estimated_budget"] for m, _s in clu["members"]),
@@ -770,12 +910,12 @@ def rebuild_solution_clusters(
                 base_formulation_json, standard_lab_tests_json,
                 anchor_lead_id, anchor_company_name, anchor_validated,
                 anchor_scientist_name, anchor_scientist_notes, anchor_validated_at,
-                member_count, avg_similarity_pct, total_pipeline_value, total_tax_credit_value,
+                member_count, open_innovation_count, avg_similarity_pct, total_pipeline_value, total_tax_credit_value,
                 countries_json, centroid_embedding_json, pgvector_enabled, created_at, updated_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             """,
             (
@@ -796,6 +936,7 @@ def rebuild_solution_clusters(
                 anchor["scientist_notes"],
                 now if anchor["scientist_validated"] else "",
                 len(members),
+                int(clu.get("open_innovation_count") or 0),
                 avg_sim,
                 round(total_pipe, 2),
                 round(total_tax_credit, 2),
@@ -816,9 +957,9 @@ def rebuild_solution_clusters(
                     cluster_id, item_type, lead_id, idea_id, company_name, country,
                     sector, solution_title, tech_family, target_substrate,
                     regulatory_trigger, target_trl, retainer_tier, estimated_budget,
-                    similarity_pct, is_anchor, scientist_validated, proposal_generated,
+                    similarity_pct, is_anchor, is_open_innovation, scientist_validated, proposal_generated,
                     embedding_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cluster_id,
@@ -837,6 +978,7 @@ def rebuild_solution_clusters(
                     m["estimated_budget"],
                     sim,
                     1 if pos == 0 else 0,
+                    int(m.get("is_open_innovation") or 0),
                     m["scientist_validated"],
                     m["proposal_generated"],
                     json.dumps(m["embedding"]),
@@ -880,10 +1022,15 @@ def list_solution_clusters(
                base_formulation_json, standard_lab_tests_json, anchor_lead_id,
                anchor_company_name, anchor_validated, anchor_scientist_name,
                anchor_scientist_notes, anchor_validated_at, member_count,
+               COALESCE(open_innovation_count, 0) AS open_innovation_count,
                avg_similarity_pct, total_pipeline_value, total_tax_credit_value,
                countries_json, pgvector_enabled, updated_at
         FROM solution_clusters
-        ORDER BY member_count DESC, total_pipeline_value DESC, id ASC
+        ORDER BY (CASE WHEN COALESCE(open_innovation_count, 0) > 0 THEN 1 ELSE 0 END) DESC,
+                 COALESCE(open_innovation_count, 0) DESC,
+                 member_count DESC,
+                 total_pipeline_value DESC,
+                 id ASC
         """
     )
     raw_clusters = [dict(r) for r in c.fetchall()]
@@ -926,6 +1073,7 @@ def list_solution_clusters(
             "anchor_scientist_notes": clu.get("anchor_scientist_notes") or "",
             "anchor_validated_at": clu.get("anchor_validated_at") or "",
             "member_count": int(clu.get("member_count") or 0),
+            "open_innovation_count": int(clu.get("open_innovation_count") or 0),
             "avg_similarity_pct": float(clu.get("avg_similarity_pct") or 100.0),
             "total_pipeline_value": float(clu.get("total_pipeline_value") or 0.0),
             "total_tax_credit_value": float(clu.get("total_tax_credit_value") or 0.0),
@@ -940,6 +1088,8 @@ def list_solution_clusters(
         "summary": {
             "total_clusters": len(out),
             "total_companies": sum(x["member_count"] for x in out),
+            "total_open_innovation_leads": sum(x["open_innovation_count"] for x in out),
+            "clusters_with_open_innovation": sum(1 for x in out if x["open_innovation_count"] > 0),
             "total_pipeline_value": round(sum(x["total_pipeline_value"] for x in out), 2),
             "total_tax_credit_value": round(sum(x["total_tax_credit_value"] for x in out), 2),
             "validated_clusters": sum(1 for x in out if x["anchor_validated"]),
@@ -963,25 +1113,34 @@ def get_solution_cluster_detail(
         return None
     clu = dict(row)
 
+    ensure_open_innovation_schema(conn)
     c.execute(
         """
         SELECT m.*, l.website, l.city, l.contact_name, l.contact_email, l.lead_score,
                l.tipo_dor_lead,
+               COALESCE(l.is_open_innovation, m.is_open_innovation, 0) AS live_is_open_innovation,
                l.scientist_approved AS live_scientist_approved,
                l.proposal_generated AS live_proposal_generated
         FROM solution_cluster_members m
         LEFT JOIN leads l ON l.id = m.lead_id
         WHERE m.cluster_id = ?
-        ORDER BY m.is_anchor DESC, m.similarity_pct DESC, m.estimated_budget DESC
+        ORDER BY COALESCE(l.is_open_innovation, m.is_open_innovation, 0) DESC,
+                 COALESCE(l.lead_score, 0) DESC,
+                 m.is_anchor DESC,
+                 m.similarity_pct DESC,
+                 m.estimated_budget DESC
         """,
         (cluster_id,),
     )
+    raw_members = [dict(r) for r in c.fetchall()]
+    member_lead_ids = [int(r["lead_id"]) for r in raw_members if r.get("lead_id") is not None]
+    oi_challenges_map = _load_open_innovation_challenges_map(conn, member_lead_ids)
+
     ctry_filter = normalize_iso_country_code(country) if (country or "").strip() else ""
     val_filter = (validation_status or "").strip().lower()
 
     members = []
-    for r in c.fetchall():
-        d = dict(r)
+    for d in raw_members:
         iso = normalize_iso_country_code(str(d.get("country") or "PT"))
         validated = bool(d.get("live_scientist_approved") if d.get("lead_id") else d.get("scientist_validated"))
         if ctry_filter and iso != ctry_filter:
@@ -991,12 +1150,16 @@ def get_solution_cluster_detail(
         if val_filter == "pending" and validated:
             continue
 
+        lid = int(d["lead_id"]) if d.get("lead_id") is not None else None
+        oi_challenge = oi_challenges_map.get(lid) if lid is not None else None
+        is_oi = bool(d.get("live_is_open_innovation")) or (oi_challenge is not None)
+
         fiscal_rule = get_tax_incentive_rule(iso)
-        eprivacy = get_eprivacy_channel_rules(iso)
+        eprivacy = _effective_eprivacy_for_member(iso, is_oi)
         members.append({
             "id": int(d["id"]),
             "item_type": d["item_type"],
-            "lead_id": d.get("lead_id"),
+            "lead_id": lid,
             "idea_id": d.get("idea_id"),
             "company_name": d["company_name"],
             "country": iso,
@@ -1007,6 +1170,8 @@ def get_solution_cluster_detail(
             "estimated_budget": float(d.get("estimated_budget") or 0.0),
             "similarity_pct": float(d.get("similarity_pct") or 100.0),
             "is_anchor": bool(d.get("is_anchor")),
+            "is_open_innovation": is_oi,
+            "open_innovation_challenge": oi_challenge,
             "scientist_validated": validated,
             "proposal_generated": bool(d.get("live_proposal_generated") if d.get("lead_id") else d.get("proposal_generated")),
             "contact_name": d.get("contact_name") or "",
@@ -1018,6 +1183,10 @@ def get_solution_cluster_detail(
             "fiscal_rate": fiscal_rule["rate"],
             "eprivacy": eprivacy,
         })
+
+    # Garantir ordenação estrita: is_open_innovation DESC, lead_score DESC (mesmo se sinal foi detetado em lead_signals)
+    members.sort(key=lambda m: (-int(m["is_open_innovation"]), -int(m["lead_score"]), -int(m["is_anchor"]), -float(m["similarity_pct"])))
+    live_oi_count = sum(1 for m in members if m["is_open_innovation"])
 
     conn.close()
     return {
@@ -1039,6 +1208,8 @@ def get_solution_cluster_detail(
         "anchor_scientist_notes": clu.get("anchor_scientist_notes") or "",
         "anchor_validated_at": clu.get("anchor_validated_at") or "",
         "member_count": int(clu.get("member_count") or 0),
+        "open_innovation_count": live_oi_count if members else int(clu.get("open_innovation_count") or 0),
+        "is_hybrid_cluster": bool(live_oi_count > 0 and live_oi_count < len(members)),
         "avg_similarity_pct": float(clu.get("avg_similarity_pct") or 100.0),
         "total_pipeline_value": float(clu.get("total_pipeline_value") or 0.0),
         "total_tax_credit_value": float(clu.get("total_tax_credit_value") or 0.0),
@@ -1138,6 +1309,7 @@ def generate_cluster_proposals_batch(
     RGPD/ePrivacy do país (sinalizando bloqueio de cold email na Alemanha/Dinamarca).
     """
     conn = get_db_connection(db_path or DB_PATH)
+    ensure_open_innovation_schema(conn)
     c = conn.cursor()
     c.execute("SELECT * FROM solution_clusters WHERE id = ?", (cluster_id,))
     crow = c.fetchone()
@@ -1148,31 +1320,46 @@ def generate_cluster_proposals_batch(
 
     if lead_ids:
         placeholders = ",".join("?" for _ in lead_ids)
-        c.execute(f"SELECT * FROM leads WHERE id IN ({placeholders})", tuple(int(x) for x in lead_ids))
+        c.execute(
+            f"SELECT * FROM leads WHERE id IN ({placeholders}) ORDER BY COALESCE(is_open_innovation, 0) DESC, lead_score DESC",
+            tuple(int(x) for x in lead_ids),
+        )
     else:
         c.execute(
             """
             SELECT l.* FROM leads l
             INNER JOIN solution_cluster_members m ON m.lead_id = l.id
             WHERE m.cluster_id = ?
-            ORDER BY m.is_anchor DESC, m.similarity_pct DESC
+            ORDER BY COALESCE(l.is_open_innovation, m.is_open_innovation, 0) DESC,
+                     COALESCE(l.lead_score, 0) DESC,
+                     m.is_anchor DESC,
+                     m.similarity_pct DESC
             """,
             (cluster_id,),
         )
     leads_rows = [dict(r) for r in c.fetchall()]
+    oi_challenges_map = _load_open_innovation_challenges_map(conn, [int(r["id"]) for r in leads_rows])
 
     now = datetime.now(timezone.utc).isoformat()
     generated_items: List[Dict[str, Any]] = []
     cold_email_blocked_count = 0
+    open_innovation_proposals_count = 0
+    standard_proposals_count = 0
 
     for lead in leads_rows:
         lid = int(lead["id"])
         iso = normalize_iso_country_code(str(lead.get("country") or "PT"))
         lang = normalize_proposal_language(None, iso)
         fiscal_rule = get_tax_incentive_rule(iso)
-        eprivacy = get_eprivacy_channel_rules(iso)
+        oi_challenge = oi_challenges_map.get(lid)
+        is_oi = bool(lead.get("is_open_innovation")) or (oi_challenge is not None)
+        eprivacy = _effective_eprivacy_for_member(iso, is_oi)
         if not eprivacy["cold_email_allowed"]:
             cold_email_blocked_count += 1
+        if is_oi:
+            open_innovation_proposals_count += 1
+        else:
+            standard_proposals_count += 1
 
         cpq = calculate_retainer_cpq(
             country=iso,
@@ -1205,9 +1392,12 @@ def generate_cluster_proposals_batch(
             directive=str(lead.get("primary_directive") or "PPWR"),
             substrate=str(lead.get("substrate_material") or ""),
             challenge=str(lead.get("technical_challenge") or ""),
+            tipo_dor_lead=str(lead.get("tipo_dor_lead") or ""),
             report_data=rag_report,
             retainer_res=cpq,
             use_llm_translation=False,
+            is_open_innovation=is_oi,
+            open_innovation_challenge=oi_challenge,
         )
 
         c.execute(
@@ -1224,6 +1414,11 @@ def generate_cluster_proposals_batch(
             "company_name": lead.get("company_name"),
             "country": iso,
             "proposal_language": lang,
+            "proposal_mode": proposal.get("proposal_mode", "standard_outreach"),
+            "is_open_innovation": is_oi,
+            "open_innovation_challenge": oi_challenge,
+            "subject_line": proposal.get("subject_line", ""),
+            "direct_contact_unlocked": bool(proposal.get("direct_contact_unlocked")),
             "first_contact_no_price": first_contact_no_price,
             "fiscal_regime": fiscal_rule["label"],
             "fiscal_rate": fiscal_rule["rate"],
@@ -1241,10 +1436,16 @@ def generate_cluster_proposals_batch(
         "cluster_code": clu["cluster_code"],
         "cluster_name": clu["cluster_name"],
         "generated_count": len(generated_items),
+        "open_innovation_proposals_count": open_innovation_proposals_count,
+        "standard_proposals_count": standard_proposals_count,
+        "hybrid_mode": bool(open_innovation_proposals_count > 0 and standard_proposals_count > 0),
         "first_contact_no_price": first_contact_no_price,
         "cold_email_blocked_count": cold_email_blocked_count,
         "proposals": generated_items,
     }
+
+
+generate_cluster_batch_proposals = generate_cluster_proposals_batch
 
 
 def build_zoho_bigin_deals_payload(
@@ -1258,6 +1459,7 @@ def build_zoho_bigin_deals_payload(
     """
     init_solution_clusters_tables(db_path)
     conn = get_db_connection(db_path or DB_PATH)
+    ensure_open_innovation_schema(conn)
     c = conn.cursor()
 
     if cluster_id is not None:
@@ -1268,12 +1470,16 @@ def build_zoho_bigin_deals_payload(
                    m.lead_id, m.company_name, m.country, m.sector, m.estimated_budget,
                    m.similarity_pct, m.is_anchor,
                    l.website, l.city, l.nif, l.contact_name, l.contact_email, l.contact_role,
-                   l.scientist_approved, l.proposal_generated, l.tipo_dor_lead
+                   l.scientist_approved, l.proposal_generated, l.tipo_dor_lead,
+                   COALESCE(l.is_open_innovation, m.is_open_innovation, 0) AS is_open_innovation
             FROM solution_clusters sc
             INNER JOIN solution_cluster_members m ON m.cluster_id = sc.id
             LEFT JOIN leads l ON l.id = m.lead_id
             WHERE sc.id = ?
-            ORDER BY m.is_anchor DESC, m.similarity_pct DESC
+            ORDER BY COALESCE(l.is_open_innovation, m.is_open_innovation, 0) DESC,
+                     COALESCE(l.lead_score, 0) DESC,
+                     m.is_anchor DESC,
+                     m.similarity_pct DESC
             """,
             (cluster_id,),
         )
@@ -1282,10 +1488,15 @@ def build_zoho_bigin_deals_payload(
             """
             SELECT sc.id AS clu_id, sc.cluster_code, sc.cluster_name, sc.retainer_tier,
                    sc.tech_family, sc.regulatory_trigger,
-                   m.lead_id, m.company_name, m.country, m.sector, m.estimated_budget,
+                   COALESCE(m.lead_id, l.id) AS lead_id,
+                   COALESCE(m.company_name, l.company_name) AS company_name,
+                   COALESCE(m.country, l.country) AS country,
+                   COALESCE(m.sector, l.sector) AS sector,
+                   COALESCE(m.estimated_budget, l.estimated_budget) AS estimated_budget,
                    m.similarity_pct, m.is_anchor,
                    l.website, l.city, l.nif, l.contact_name, l.contact_email, l.contact_role,
-                   l.scientist_approved, l.proposal_generated, l.tipo_dor_lead
+                   l.scientist_approved, l.proposal_generated, l.tipo_dor_lead,
+                   COALESCE(l.is_open_innovation, 0) AS is_open_innovation
             FROM leads l
             LEFT JOIN solution_cluster_members m ON m.lead_id = l.id
             LEFT JOIN solution_clusters sc ON sc.id = m.cluster_id
@@ -1299,6 +1510,8 @@ def build_zoho_bigin_deals_payload(
         raise ValueError("Forneça `cluster_id` ou `lead_id`.")
 
     rows = [dict(r) for r in c.fetchall()]
+    row_lead_ids = [int(r["lead_id"]) for r in rows if r.get("lead_id") is not None]
+    oi_challenges_map = _load_open_innovation_challenges_map(conn, row_lead_ids)
     conn.close()
 
     deals: List[Dict[str, Any]] = []
@@ -1306,7 +1519,15 @@ def build_zoho_bigin_deals_payload(
         iso = normalize_iso_country_code(str(r.get("country") or "PT"))
         lang = normalize_proposal_language(None, iso)
         fiscal_rule = get_tax_incentive_rule(iso)
-        eprivacy = get_eprivacy_channel_rules(iso)
+        lid = int(r["lead_id"]) if r.get("lead_id") is not None else None
+        oi_challenge = oi_challenges_map.get(lid) if lid is not None else None
+        is_oi = bool(r.get("is_open_innovation")) or (oi_challenge is not None)
+        oi_challenge_str = ""
+        if oi_challenge:
+            ch_t = str(oi_challenge.get("title") or "").strip()
+            ch_u = str(oi_challenge.get("source_url") or "").strip()
+            oi_challenge_str = f"{ch_t} ({ch_u})" if (ch_t and ch_u) else (ch_t or ch_u)
+        eprivacy = _effective_eprivacy_for_member(iso, is_oi)
         clu_code = str(r.get("cluster_code") or "UNCLUSTERED")
         clu_name = str(r.get("cluster_name") or "Sem Cluster Associado")
         stage = (
@@ -1332,6 +1553,9 @@ def build_zoho_bigin_deals_payload(
             "Sector": r.get("sector") or "",
             "tipo_dor_lead": r.get("tipo_dor_lead") or "Pressão Regulatória",
             "Pain_Maturity_Level": r.get("tipo_dor_lead") or "Pressão Regulatória",
+            "Is_Open_Innovation": is_oi,
+            "Open_Innovation_Challenge": oi_challenge_str,
+            "Tags": ["Inovação Aberta", "Open Innovation"] if is_oi else [],
             "Proposal_Language": lang,
             "Fiscal_Incentive_Program": fiscal_rule["label"],
             "Estimated_Tax_Credit_EUR": round(float(r.get("estimated_budget") or 30000.0) * float(fiscal_rule["rate"]), 2),
@@ -1345,6 +1569,7 @@ def build_zoho_bigin_deals_payload(
             "Description": (
                 f"Cluster de Solução: {clu_name} ({clu_code}) | Aderência: {r.get('similarity_pct', 100)}% | "
                 f"Gatilho: {r.get('regulatory_trigger') or ''} | Canal RGPD/ePrivacy: {eprivacy['channel_status']}"
+                + (f" | Desafio Inovação Aberta: {oi_challenge_str}" if oi_challenge_str else "")
             ),
         })
 

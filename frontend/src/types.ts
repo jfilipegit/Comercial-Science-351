@@ -1,3 +1,10 @@
+export interface OpenInnovationChallenge {
+  title: string;
+  source_name: string;
+  source_url?: string;
+  excerpt?: string;
+}
+
 export interface Lead {
   id: number;
   company_name: string;
@@ -23,6 +30,8 @@ export interface Lead {
   contact_linkedin?: string;
   lead_score: number;
   tipo_dor_lead?: 'Dor Explícita' | 'I&D Ativo / Histórico' | 'Pressão Regulatória' | string;
+  is_open_innovation?: boolean;
+  open_innovation_challenge?: OpenInnovationChallenge | null;
   status: 'Novo' | 'Qualificado' | 'Em Análise Técnica' | 'RAG Gerado' | 'Reunião Agendada' | 'Perdido';
   notes?: string;
   signal_origin?: string;
@@ -255,6 +264,7 @@ export interface LeadStats {
   total_pipeline_value: number;
   approved_by_scientists: number;
   proposals_ready: number;
+  open_innovation_count?: number;
 }
 
 export interface PubChemGHS {
@@ -536,6 +546,7 @@ export interface FeasibilityReport {
   directive: string;
   substrate: string;
   challenge: string;
+  open_innovation_context?: (OpenInnovationChallenge & { active?: boolean; signal_type?: string }) | null;
   domain_detected?: string;
   validation_regime?: ValidationRegime;
   sector_regime?: SectorRegimeInfo;
@@ -609,6 +620,10 @@ export interface CPQCalculationResult {
     proposal_language: 'PT' | 'ES' | 'EN';
     proposal_language_label: string;
     translation_mode: string;
+    proposal_mode?: 'open_innovation_response' | 'standard_outreach' | string;
+    is_open_innovation?: boolean;
+    subject_line?: string;
+    direct_contact_unlocked?: boolean;
     first_contact_no_price: boolean;
     commercial_outreach_narrative: string;
     executive_summary: string;

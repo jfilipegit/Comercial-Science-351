@@ -9,12 +9,16 @@ Fornece métricas agregadas sobre:
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from country_rules import TAX_INCENTIVE_RULES, get_tax_incentive_rule, normalize_iso_country_code
-from db_core import get_database_runtime_status, get_db_connection
+from db_core import ensure_open_innovation_schema, get_database_runtime_status, get_db_connection
+from lead_discovery.pain_maturity import OPEN_INNOVATION_SIGNAL_TYPE
 from scientific_engine.cache import init_scientific_tables
 from scientific_engine.config import DB_PATH
 
@@ -281,6 +285,8 @@ def _build_country_clause(col_expr: str, country: str) -> Tuple[str, List[Any]]:
         return "", []
     if raw in ("ES", "ESP", "ESPANHA", "ESPAÑA", "SPAIN"):
         return f" AND UPPER(TRIM(COALESCE({col_expr}, ''))) IN ('ES', 'ESP', 'ESPANHA', 'ESPAÑA', 'SPAIN')", []
+    if raw in ("CH", "CHE", "SUÍÇA", "SUICA", "SWITZERLAND", "SCHWEIZ", "SUISSE", "SVIZZERA"):
+        return f" AND UPPER(TRIM(COALESCE({col_expr}, ''))) IN ('CH', 'CHE', 'SUÍÇA', 'SUICA', 'SWITZERLAND', 'SCHWEIZ', 'SUISSE', 'SVIZZERA')", []
     if raw in ("PT", "PRT", "PORTUGAL"):
         return f" AND ({col_expr} IS NULL OR TRIM({col_expr}) = '' OR UPPER(TRIM({col_expr})) IN ('PT', 'PRT', 'PORTUGAL'))", []
     return f" AND UPPER(TRIM(COALESCE({col_expr}, ''))) = ?", [raw]
@@ -321,6 +327,10 @@ _SIGNAL_CATEGORY_ORDER = (
     "Patentes OEPM / EPO",
     "Expositores Feiras ES",
     "Centros Tecnológicos ES",
+    "Clústeres & Associações CH",
+    "ARAMIS / Innosuisse CH",
+    "Swissreg / Patentes CH",
+    "Vagas Técnicas CH",
     "CORDIS UE",
     "Vagas Técnicas (LinkedIn/Net-Empregos)",
     "Serper.dev",
@@ -345,6 +355,21 @@ _SCIENTIFIC_DB_SPECS = (
     ("digital_csic", "DIGITAL.CSIC"),
     ("oepm_invenes", "OEPM / INVENES"),
     ("cordis_eu", "CORDIS UE (I&D Global)"),
+    ("aramis_ch", "ARAMIS (Innosuisse CH)"),
+    ("eth_research", "ETH Research Collection"),
+    ("dora_lib4ri", "DORA (Empa / PSI / Eawag)"),
+    ("infoscience_epfl", "Infoscience (EPFL)"),
+    ("zenodo", "Zenodo Open Science"),
+    ("wipo_patentscope", "WIPO PATENTSCOPE (WO)"),
+    ("swissreg_ipi", "Swissreg (IPI CH)"),
+    ("nist_webbook", "NIST Chemistry WebBook"),
+    ("echa_reach", "ECHA (SVHC / Anexo XVII)"),
+    ("efsa_openfoodtox", "EFSA OpenFoodTox"),
+    ("rcaap_pt", "RCAAP (Repositórios PT)"),
+    ("fraunhofer_publica", "Fraunhofer Publica"),
+    ("core_api", "CORE API (Open Access)"),
+    ("uspto_patentsview", "USPTO PatentsView (US)"),
+    ("cameo_clp", "CAMEO Chemicals (NOAA) / ECHA CLP"),
 )
 
 
@@ -353,6 +378,63 @@ def _classify_signal_source(signal_type: str, source_name: str, source_url: str)
     st_low = st.lower()
     sn = (source_name or "").lower()
     su = (source_url or "").lower()
+    if (
+        "aramis" in st_low
+        or "aramis" in sn
+        or "aramis.admin.ch" in su
+        or "innosuisse" in st_low
+        or "innosuisse" in sn
+    ):
+        return "ARAMIS / Innosuisse CH"
+    if (
+        "swissreg" in st_low
+        or "swissreg" in sn
+        or "swissreg.ch" in su
+        or "ipi ch" in sn
+        or "patente ch" in st_low
+        or "patentes ch" in st_low
+    ):
+        return "Swissreg / Patentes CH"
+    if (
+        "vagas técnicas ch" in st_low
+        or "vagas técnicas ch" in sn
+        or "jobs.ch" in sn
+        or "jobs.ch" in su
+        or "jobup.ch" in sn
+        or "jobup.ch" in su
+        or "myscience.ch" in sn
+        or "myscience.ch" in su
+        or ("vaga" in st_low and (" ch" in sn or sn.endswith("ch") or ".ch/" in su))
+    ):
+        return "Vagas Técnicas CH"
+    if (
+        st == "Diretório Oficial CH"
+        or st.startswith("Ecossistema CH")
+        or "clústeres & associações ch" in st_low
+        or any(
+            k in sn or k in su
+            for k in (
+                "kunststoff.swiss",
+                "swiss polymers",
+                "swiss packaging",
+                "svi (",
+                "scienceindustries",
+                "skw (",
+                "skw ",
+                "bioalps",
+                "swiss textiles",
+                "swiss food research",
+                "cluster food & nutrition",
+                "öbu",
+                "oebu",
+                "swiss circular",
+                "swissmem",
+                "zefix.admin.ch",
+                "zefix",
+            )
+        )
+    ):
+        return "Clústeres & Associações CH"
     if st == "CORDIS I&D" or sn.startswith("cordis") or "cordis" in st_low:
         return "CORDIS UE"
     if (
@@ -475,6 +557,35 @@ def classify_lead_origin_source(signal_origin: str) -> str:
         return ""
     if so in _SIGNAL_CATEGORY_ORDER:
         return so
+    if "aramis" in low or "innosuisse" in low:
+        return "ARAMIS / Innosuisse CH"
+    if "swissreg" in low or "ipi ch" in low or "patentes ch" in low or "patente ch" in low:
+        return "Swissreg / Patentes CH"
+    if "vagas técnicas ch" in low or "jobs.ch" in low or "jobup.ch" in low or "myscience.ch" in low:
+        return "Vagas Técnicas CH"
+    if (
+        so.startswith("Ecossistema CH")
+        or so == "Diretório Oficial CH"
+        or any(
+            k in low
+            for k in (
+                "kunststoff",
+                "swiss polymers",
+                "swiss packaging",
+                "scienceindustries",
+                "bioalps",
+                "swiss textiles",
+                "swiss food research",
+                "cluster food & nutrition",
+                "öbu",
+                "oebu",
+                "swiss circular",
+                "swissmem",
+                "zefix",
+            )
+        )
+    ):
+        return "Clústeres & Associações CH"
     if so == "CORDIS I&D" or "cordis" in low:
         return "CORDIS UE"
     if so in ("Vaga Ativa", "EURAXESS I&D", "BEP Pública") or "vaga" in low or "euraxess" in low or "infojobs" in low:
@@ -593,6 +704,36 @@ def _match_scientific_db_id(source_label: str) -> Optional[str]:
         return "oepm_invenes"
     if s.startswith("cordis"):
         return "cordis_eu"
+    if "aramis" in s:
+        return "aramis_ch"
+    if "eth research" in s or "eth_research" in s or "ethz" in s:
+        return "eth_research"
+    if "dora" in s or "lib4ri" in s or "empa" in s:
+        return "dora_lib4ri"
+    if "infoscience" in s or "epfl" in s:
+        return "infoscience_epfl"
+    if "zenodo" in s:
+        return "zenodo"
+    if "wipo" in s or "patentscope" in s:
+        return "wipo_patentscope"
+    if "swissreg" in s or "ipi ch" in s:
+        return "swissreg_ipi"
+    if "nist" in s or "webbook" in s:
+        return "nist_webbook"
+    if "echa" in s and "clp" in s or "cameo" in s:
+        return "cameo_clp"
+    if "echa" in s:
+        return "echa_reach"
+    if "efsa" in s or "openfoodtox" in s:
+        return "efsa_openfoodtox"
+    if "rcaap" in s:
+        return "rcaap_pt"
+    if "fraunhofer" in s or "publica" in s:
+        return "fraunhofer_publica"
+    if "core api" in s or s == "core" or "core_api" in s:
+        return "core_api"
+    if "uspto" in s or "patentsview" in s:
+        return "uspto_patentsview"
     return None
 
 
@@ -618,6 +759,36 @@ def _match_cache_db_id(cache_source: str) -> Optional[str]:
         return "oepm_invenes"
     if s.startswith("cordis"):
         return "cordis_eu"
+    if s.startswith("aramis"):
+        return "aramis_ch"
+    if s.startswith("eth_research") or s.startswith("eth"):
+        return "eth_research"
+    if s.startswith("dora") or s.startswith("lib4ri"):
+        return "dora_lib4ri"
+    if s.startswith("infoscience") or s.startswith("epfl"):
+        return "infoscience_epfl"
+    if s.startswith("zenodo"):
+        return "zenodo"
+    if s.startswith("wipo") or s.startswith("patentscope"):
+        return "wipo_patentscope"
+    if s.startswith("swissreg"):
+        return "swissreg_ipi"
+    if s.startswith("nist"):
+        return "nist_webbook"
+    if s.startswith("cameo"):
+        return "cameo_clp"
+    if s.startswith("echa"):
+        return "echa_reach"
+    if s.startswith("efsa") or s.startswith("openfoodtox"):
+        return "efsa_openfoodtox"
+    if s.startswith("rcaap"):
+        return "rcaap_pt"
+    if s.startswith("fraunhofer"):
+        return "fraunhofer_publica"
+    if s.startswith("core_api") or s.startswith("core_v3"):
+        return "core_api"
+    if s.startswith("uspto") or s.startswith("patentsview"):
+        return "uspto_patentsview"
     return None
 
 
@@ -640,6 +811,7 @@ def _compute_pipeline_overview(
     ctry_sql, ctry_params = _build_country_clause("l.country", country)
     lead_where = f"1=1{sec_sql}{date_sql}{ctry_sql}"
     lead_params = tuple(sec_params + date_params + ctry_params)
+    ensure_open_innovation_schema(conn)
 
     kpi_row = _safe_fetchone(
         conn,
@@ -649,6 +821,9 @@ def _compute_pipeline_overview(
             COUNT(*) AS total_companies,
             SUM(CASE WHEN COALESCE(l.lead_score, 0) >= 80 THEN 1 ELSE 0 END) AS tier_1,
             SUM(CASE WHEN COALESCE(l.lead_score, 0) >= 65 AND COALESCE(l.lead_score, 0) < 80 THEN 1 ELSE 0 END) AS tier_2,
+            SUM(CASE WHEN COALESCE(l.is_open_innovation, 0) = 1
+                 OR EXISTS (SELECT 1 FROM lead_signals ls WHERE ls.lead_id = l.id AND ls.signal_type = ?)
+                 THEN 1 ELSE 0 END) AS open_innovation_count,
             COALESCE(SUM(COALESCE(l.estimated_budget, 0.0)), 0.0) AS estimated_pipeline_value,
             SUM(CASE WHEN COALESCE(l.proposal_generated, 0) = 1 THEN 1 ELSE 0 END) AS stage_proposal,
             SUM(CASE WHEN COALESCE(l.proposal_generated, 0) = 0 AND COALESCE(l.scientist_approved, 0) = 1 THEN 1 ELSE 0 END) AS stage_validated,
@@ -659,7 +834,7 @@ def _compute_pipeline_overview(
         FROM leads l
         WHERE {lead_where}
         """,
-        lead_params,
+        tuple([OPEN_INNOVATION_SIGNAL_TYPE] + list(lead_params)),
     )
 
     # Cálculo dinâmico de Crédito Fiscal Estimado por país (TAX_INCENTIVE_RULES)
@@ -793,6 +968,7 @@ def _compute_pipeline_overview(
     return {
         "active_country": active_country_iso,
         "total_industrial_companies": total_companies,
+        "open_innovation_count": int(kpi_row.get("open_innovation_count") or 0),
         "qualified_leads": {
             "total": tier_1 + tier_2,
             "tier_1": tier_1,
@@ -1066,6 +1242,10 @@ def _compute_contacts_waterfall_audit(
     }
 
 
+_SCI_HEALTH_LOCK = threading.Lock()
+_SCI_HEALTH_CACHE: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+
+
 def _compute_scientific_databases_health(
     conn: Any,
     c: Any,
@@ -1074,6 +1254,41 @@ def _compute_scientific_databases_health(
     date_to: str,
     country: str = "",
 ) -> Dict[str, Any]:
+    cache_key: Optional[Tuple[Any, ...]] = None
+    if _is_pg(conn):
+        try:
+            sig_rows = _safe_fetchall(
+                conn,
+                c,
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM feasibility_reports) AS fr_cnt,
+                    (SELECT COALESCE(MAX(id), 0) FROM feasibility_reports) AS fr_max,
+                    (SELECT COUNT(*) FROM feasibility_reports WHERE feasibility_status = 'VIABLE_CANDIDATES') AS fr_via,
+                    (SELECT COUNT(*) FROM scientific_cache) AS sc_cnt
+                """,
+                (),
+            )
+            if sig_rows:
+                sr = sig_rows[0]
+                cache_key = (
+                    int(sr.get("fr_cnt") or 0),
+                    int(sr.get("fr_max") or 0),
+                    int(sr.get("fr_via") or 0),
+                    int(sr.get("sc_cnt") or 0),
+                    _has_epo_credentials(),
+                    (sector or "").strip().lower(),
+                    (country or "").strip().upper(),
+                    (date_from or "").strip(),
+                    (date_to or "").strip(),
+                )
+                with _SCI_HEALTH_LOCK:
+                    hit = _SCI_HEALTH_CACHE.get(cache_key)
+                    if hit and (time.monotonic() - hit[0]) < 120.0:
+                        return copy.deepcopy(hit[1])
+        except Exception:
+            cache_key = None
+
     sec_sql, sec_params = _build_sector_clause("l.sector", sector)
     ctry_sql, ctry_params = _build_country_clause("l.country", country)
     fr_date_sql, fr_date_params = _build_date_clause("fr.created_at", date_from, date_to)
@@ -1261,7 +1476,7 @@ def _compute_scientific_databases_health(
             "cache_entries": cache_entries_by_db[db_id],
         })
 
-    return {
+    result_payload = {
         "pool_scope": "GLOBAL (Agnóstico ao País)",
         "databases": databases,
         "rag_quality": {
@@ -1273,6 +1488,12 @@ def _compute_scientific_databases_health(
             "substrate_sector_blocks_avoided": substrate_sector_blocks_avoided,
         },
     }
+    if cache_key is not None:
+        with _SCI_HEALTH_LOCK:
+            if len(_SCI_HEALTH_CACHE) > 64:
+                _SCI_HEALTH_CACHE.clear()
+            _SCI_HEALTH_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(result_payload))
+    return result_payload
 
 
 def get_executive_dashboard_overview(
@@ -1331,10 +1552,10 @@ def get_executive_dashboard_overview(
         c,
         "SELECT DISTINCT COALESCE(NULLIF(TRIM(country), ''), 'PT') AS country FROM leads",
     )
-    available_countries_set = {"PT", "ES"}
+    available_countries_set = {"PT", "ES", "CH"}
     for cr in ctry_rows:
         available_countries_set.add(normalize_iso_country_code(str(cr.get("country") or "PT")))
-    available_countries = ["PT", "ES"] + sorted(c for c in available_countries_set if c not in ("PT", "ES"))
+    available_countries = ["PT", "ES", "CH"] + sorted(c for c in available_countries_set if c not in ("PT", "ES", "CH"))
     normalized_filter_country = normalize_iso_country_code(country) if (country or "").strip() else ""
 
     conn.close()

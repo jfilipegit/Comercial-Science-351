@@ -323,8 +323,8 @@ def _get_pg_pool(dsn: str) -> Any:
             pool = ConnectionPool(
                 conninfo=dsn,
                 min_size=1,
-                max_size=12,
-                timeout=5.0,
+                max_size=32,
+                timeout=15.0,
                 kwargs={"connect_timeout": 3},
                 open=True,
             )
@@ -347,6 +347,8 @@ def init_postgres_schema(dsn: Optional[str] = None) -> bool:
             cur.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS retainer_credits INTEGER DEFAULT 160;")
             cur.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS big_mac_multiplier DOUBLE PRECISION DEFAULT 1.0;")
             cur.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS first_contact_no_price INTEGER DEFAULT 1;")
+            cur.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS tipo_dor_lead TEXT DEFAULT 'Pressão Regulatória';")
+            cur.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS is_open_innovation INTEGER DEFAULT 0;")
             cur.execute(
                 "UPDATE leads SET country = 'PT' WHERE country IS NULL OR TRIM(country) = '' OR LOWER(TRIM(country)) IN ('portugal', 'pt');"
             )
@@ -357,6 +359,33 @@ def init_postgres_schema(dsn: Optional[str] = None) -> bool:
     with _pool_lock:
         _pg_schema_initialized.add(target_dsn)
     return True
+
+
+def ensure_open_innovation_schema(conn: Any) -> bool:
+    """
+    Garante idempotentemente a existência da coluna `leads.is_open_innovation` (INTEGER DEFAULT 0)
+    em PostgreSQL (`ALTER TABLE leads ADD COLUMN IF NOT EXISTS`) e em SQLite (`PRAGMA table_info`).
+    """
+    c = conn.cursor()
+    try:
+        if getattr(conn, "engine", "") == "postgresql":
+            c.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS is_open_innovation INTEGER DEFAULT 0")
+            conn.commit()
+            return True
+        c.execute("PRAGMA table_info(leads)")
+        cols = {str(r[1]).lower() for r in c.fetchall()}
+        if not cols:
+            return False
+        if "is_open_innovation" not in cols:
+            c.execute("ALTER TABLE leads ADD COLUMN is_open_innovation INTEGER DEFAULT 0")
+            conn.commit()
+        return True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
 
 
 def _can_reach_pg_tcp(dsn: str, timeout: float = 0.35) -> bool:

@@ -52,21 +52,29 @@ LEGAL_SUFFIXES_RE = re.compile(
 
 EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}\b")
 PT_PHONE_RE = re.compile(r"(?:\+351[\s\-]?|\b)(?:2\d{2}|9[1236]\d)[\s\-]?\d{3}[\s\-]?\d{3}\b")
+CH_PHONE_RE = re.compile(r"(?:\+41|0041)[\s\-\.]?(?:\(0\)\s*)?\d{2}[\s\-\.]?\d{3}[\s\-\.]?\d{2}[\s\-\.]?\d{2}\b")
+ES_PHONE_RE = re.compile(r"(?:\+34|0034)[\s\-\.]?[6789]\d{2}[\s\-\.]?\d{3}[\s\-\.]?\d{3}\b")
 LINKEDIN_IN_RE = re.compile(r"https?://(?:[a-z]{2,3}\.)?linkedin\.com/in/[a-zA-Z0-9\-_%]+/?", re.IGNORECASE)
 
 TARGET_ROLE_WEIGHTS: List[Tuple[List[str], int, str]] = [
-    (["r&d", "i&d", "p&d", "research", "investigação", "investigacao", "formulação", "formulacao",
-      "cso", "chief scientific", "diretor científico", "diretor cientifico", "head of science"], 97, "I&D / Ciência"),
-    (["inovação", "inovacao", "innovation", "cto", "technology", "materiais", "materials", "polímer", "polymer", "químic", "quimic"], 93, "Inovação & Tecnologia"),
-    (["diretor técnico", "diretor tecnico", "technical director", "head of technical", "engenharia de produto", "product development", "diretor de produto", "head of product", "product manager", "gestor de produto"], 90, "Direção Técnica & Produto"),
-    (["qualidade", "quality", "regulament", "regulatory", "qa", "qc", "compliance", "sustentabilidade", "sustainability"], 86, "Qualidade & Regulamentação"),
-    (["industrial", "operações", "operacoes", "operations", "produção", "producao", "manufacturing", "plant director", "coo"], 82, "Operações Industriais"),
-    (["ceo", "managing director", "diretor geral", "diretor-geral", "administrador", "administração", "administracao", "founder", "fundador", "presidente", "general manager"], 78, "Direção Executiva"),
-    (["investigador", "researcher", "scientist", "chemist", "engineer", "engenheiro"], 72, "Especialista I&D"),
+    (["r&d", "i&d", "i+d", "p&d", "f&e", "research", "forschung", "investigação", "investigacao", "investigación", "formulação", "formulacao", "formulation",
+      "cso", "chief scientific", "diretor científico", "diretor cientifico", "head of science", "leiter entwicklung", "leiter f&e"], 97, "I&D / Ciência"),
+    (["inovação", "inovacao", "innovación", "innovation", "cto", "technology", "materiais", "materials", "materiales", "polímer", "polymer", "químic", "quimic", "chemie", "packaging", "envases", "verpackung"], 93, "Inovação, Materiais & Packaging"),
+    (["diretor técnico", "diretor tecnico", "director técnico", "director tecnico", "technical director", "directeur technique", "technischer leiter", "head of technical", "engenharia de produto", "product development", "diretor de produto", "head of product", "product manager", "gestor de produto"], 90, "Direção Técnica & Produto"),
+    (["qualidade", "quality", "calidad", "qualität", "qualite", "regulament", "regulatory", "qa", "qc", "compliance", "sustentabilidade", "sustainability", "sostenibilidad", "nachhaltigkeit"], 86, "Qualidade & Regulamentação"),
+    (["industrial", "operações", "operacoes", "operaciones", "operations", "produção", "producao", "producción", "produktion", "manufacturing", "plant director", "betriebsleiter", "produktionsleiter", "coo"], 82, "Operações Industriais"),
+    (["ceo", "managing director", "geschäftsführer", "geschaeftsfuehrer", "geschäftsleitung", "verwaltungsrat", "inhaber", "direktor", "directeur général", "directeur general", "director general", "diretor geral", "diretor-geral", "administrador", "administração", "administracao", "founder", "fundador", "presidente", "general manager"], 78, "Direção Executiva"),
+    (["investigador", "researcher", "scientist", "chemist", "engineer", "engenheiro", "ingeniero", "ingenieur"], 72, "Especialista I&D"),
 ]
 
 
+_TABLES_INITIALIZED = False
+
+
 def init_enrichment_tables(db_path: str = DB_PATH) -> None:
+    global _TABLES_INITIALIZED
+    if _TABLES_INITIALIZED and db_path == DB_PATH:
+        return
     conn = get_db_connection(db_path)
     c = conn.cursor()
     c.execute(
@@ -111,6 +119,22 @@ def init_enrichment_tables(db_path: str = DB_PATH) -> None:
     )
     conn.commit()
     conn.close()
+    if db_path == DB_PATH:
+        _TABLES_INITIALIZED = True
+
+
+def _clean_brand_query(company_name: str) -> str:
+    """Remove sufixos legais, parênteses e sufixos geográficos para melhorar recall em ORCID/EuropePMC/Wikidata."""
+    s = re.sub(r"\([^)]*\)", " ", company_name or "")
+    s = re.sub(
+        r"\b(s\.?a\.?u?\.?|s\.?l\.?u?\.?|lda\.?|limitada|unipessoal|ag|gmbh|sarl|sàrl|sagl|inc\.?|ltd\.?|llc|b\.?v\.?|co\.?|cie\.?|kg|klg|schweiz|switzerland|suisse|espana|españa|spain|portugal|international|holding|group|grupo)\b",
+        " ",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"[,;/\-]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) >= 3 else (company_name or "").strip()
 
 
 def _strip_accents(text: str) -> str:
@@ -720,45 +744,78 @@ def _ddg_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
     return results
 
 
-def _source_web_domain_and_linkedin(company_name: str, existing_domain: str = "") -> Dict[str, Any]:
+def _source_web_domain_and_linkedin(
+    company_name: str,
+    existing_domain: str = "",
+    country: str = "PT",
+    use_serper: bool = False,
+) -> Dict[str, Any]:
     t0 = time.time()
     discovered_domain = existing_domain
     candidates: List[Dict[str, Any]] = []
-    tokens = _core_company_tokens(company_name)
+    ctry = (country or "PT").upper().strip()
 
     def _run_search(q: str) -> List[Dict[str, str]]:
-        from .connectors import _serper_or_cse_search
+        if use_serper:
+            from .connectors import _serper_or_cse_search
 
-        indexed_hits, mode = _serper_or_cse_search(q, max_results=8)
-        if indexed_hits:
-            return [
-                {"title": it.get("title", ""), "url": it.get("link", ""), "snippet": it.get("snippet", "")}
-                for it in indexed_hits
-            ]
+            indexed_hits, _mode = _serper_or_cse_search(q, max_results=8)
+            if indexed_hits:
+                return [
+                    {"title": it.get("title", ""), "url": it.get("link", ""), "snippet": it.get("snippet", "")}
+                    for it in indexed_hits
+                ]
         return _ddg_html_search(q, max_results=8)
 
     try:
         if not discovered_domain:
-            site_hits = _run_search(f'"{company_name}" Portugal')
+            if ctry == "CH":
+                site_hits = _run_search(f'"{company_name}" (Switzerland OR Schweiz OR Suisse)')
+            elif ctry == "ES":
+                site_hits = _run_search(f'"{company_name}" España')
+            else:
+                site_hits = _run_search(f'"{company_name}" Portugal')
             for h in site_hits:
                 dom = _extract_domain(h.get("url", ""))
                 if not _is_clean_corporate_domain(dom):
                     continue
-                id_ok, _ = validate_pt_company_identity_and_domain(
-                    company_name,
-                    dom,
-                    page_text=h.get("snippet", ""),
-                    title=h.get("title", ""),
-                )
-                if id_ok:
+                if ctry == "CH":
+                    if dom.endswith(".pt") or "expired" in dom:
+                        continue
                     discovered_domain = dom
                     break
+                elif ctry == "ES":
+                    if dom.endswith(".pt") or "expired" in dom:
+                        continue
+                    discovered_domain = dom
+                    break
+                else:
+                    id_ok, _ = validate_pt_company_identity_and_domain(
+                        company_name,
+                        dom,
+                        page_text=h.get("snippet", ""),
+                        title=h.get("title", ""),
+                    )
+                    if id_ok:
+                        discovered_domain = dom
+                        break
 
-        # Pesquisa de perfis LinkedIn públicos para decisores I&D / Qualidade / Produto / Operações / Administração em Portugal
-        li_query = (
-            f'site:linkedin.com/in "{company_name}" Portugal '
-            '("Diretor" OR "Director" OR "I&D" OR "R&D" OR "Qualidade" OR "Quality" OR "Produto" OR "Operações" OR "Operations" OR "Administração" OR "Administrador" OR CEO OR CTO)'
-        )
+        # Pesquisa de perfis LinkedIn públicos por país para decisores R&D / Quality / Packaging / Technical / Operations / CEO
+        if ctry == "CH":
+            li_query = (
+                f'site:linkedin.com/in "{company_name}" (Switzerland OR Schweiz OR Suisse) '
+                '("R&D" OR "Quality" OR "Packaging" OR "Technical Director" OR "Operations" OR "Geschäftsführer" OR "Head of" OR CEO OR CTO)'
+            )
+        elif ctry == "ES":
+            li_query = (
+                f'site:linkedin.com/in "{company_name}" (España OR Spain) '
+                '("Director" OR "I+D" OR "R&D" OR "Calidad" OR "Quality" OR "Packaging" OR "Envases" OR "Operaciones" OR "Técnico" OR CEO OR CTO)'
+            )
+        else:
+            li_query = (
+                f'site:linkedin.com/in "{company_name}" Portugal '
+                '("Diretor" OR "Director" OR "I&D" OR "R&D" OR "Qualidade" OR "Quality" OR "Produto" OR "Operações" OR "Operations" OR "Administração" OR "Administrador" OR CEO OR CTO)'
+            )
         li_hits = _run_search(li_query)
         seen_names = set()
         for h in li_hits:
@@ -823,11 +880,18 @@ def _extract_people_from_html_text(text: str, company_name: str, page_url: str) 
     seen = set()
     role_pattern = (
         r"(?:Diretor(?:a)?(?:\s+de)?\s+(?:I&D|Inovação|Qualidade|Técnico|Industrial|Operações|Geral|Desenvolvimento|Sustentabilidade|Comercial)"
-        r"|R&D\s+Director|Head\s+of\s+(?:R&D|Innovation|Quality|Technical|Operations|Science)"
+        r"|Director(?:a)?(?:\s+de)?\s+(?:I\+D|Innovación|Calidad|Técnico|Industrial|Operaciones|General|Desarrollo|Packaging|Envases|Producción|Sostenibilidad)"
+        r"|Directeur(?:\s+Général|\s+Technique|\s+R&D|\s+Qualité|\s+Industriel|\s+des\s+Opérations)"
+        r"|Geschäftsführer(?:in)?|Geschäftsleitung|Verwaltungsratspräsident(?:in)?|Verwaltungsrat|Inhaber(?:in)?"
+        r"|Leiter(?:in)?\s+(?:F&E|Entwicklung|Forschung|Qualität|Produktion|Technik|Verpackung|Betrieb)"
+        r"|Technischer\s+Leiter|Betriebsleiter(?:in)?|Produktionsleiter(?:in)?|Qualitätsleiter(?:in)?"
+        r"|(?:R&D|Technical|Quality|Packaging|Operations|Innovation|Plant)\s+(?:Director|Manager|Lead)"
+        r"|Head\s+of\s+(?:R&D|Innovation|Quality|Technical|Operations|Science|Packaging|Development|Production|Sustainability)"
         r"|Chief\s+(?:Executive|Scientific|Technology|Operating)\s+Officer"
-        r"|CEO|CTO|CSO|COO|Managing\s+Director|Administrador(?:a)?|Responsável\s+de\s+(?:I&D|Qualidade|Laboratório|Inovação))"
+        r"|CEO|CTO|CSO|COO|Managing\s+Director|Administrador(?:a)?|Responsável\s+de\s+(?:I&D|Qualidade|Laboratório|Inovação)"
+        r"|Responsable\s+de\s+(?:I\+D|Calidad|Laboratorio|Innovación|Packaging|Producción|Operaciones))"
     )
-    name_pat = r"([A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-záéíóúâêôãõç]{1,18}(?:\s+(?:de|da|do|dos|das|[A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-záéíóúâêôãõç]{1,20})){1,3})"
+    name_pat = r"([A-ZÁÉÍÓÚÂÊÔÃÕÇÄÖÜÑ][a-záéíóúâêôãõçäöüßñ]{1,18}(?:\s+(?:de|da|do|dos|das|von|van|der|del|la|[A-ZÁÉÍÓÚÂÊÔÃÕÇÄÖÜÑ][a-záéíóúâêôãõçäöüßñ]{1,20})){1,3})"
 
     # Padrão 1: "Nome Apelido - Cargo" ou "Nome Apelido, Cargo"
     for m in re.finditer(rf"{name_pat}\s*[,|\-–—\n]\s*({role_pattern})", text):
@@ -874,11 +938,12 @@ def _extract_people_from_html_text(text: str, company_name: str, page_url: str) 
     return candidates
 
 
-def _source_corporate_website(domain: str, company_name: str) -> Dict[str, Any]:
+def _source_corporate_website(domain: str, company_name: str, country: str = "PT") -> Dict[str, Any]:
     t0 = time.time()
     if not domain:
         return {"source": "Website Corporativo Oficial", "status": "skipped_no_domain", "candidates": [], "nominal_emails": [], "general_emails": [], "phones": [], "ms": 0}
 
+    ctry = (country or "PT").upper().strip()
     candidate_roots = [f"https://www.{domain}", f"https://{domain}", f"http://www.{domain}"]
     resolved_base = ""
     pages_to_visit: List[str] = []
@@ -896,7 +961,7 @@ def _source_corporate_website(domain: str, company_name: str) -> Dict[str, Any]:
         resp = None
         for root_url in candidate_roots:
             try:
-                r0 = requests.get(root_url, headers={"User-Agent": USER_AGENT}, timeout=6, allow_redirects=True)
+                r0 = requests.get(root_url, headers={"User-Agent": USER_AGENT}, timeout=(3, 4), allow_redirects=True)
                 if r0.status_code == 200:
                     resp = r0
                     parsed_r = urllib.parse.urlparse(r0.url)
@@ -909,7 +974,12 @@ def _source_corporate_website(domain: str, company_name: str) -> Dict[str, Any]:
         if resp is not None:
             visited.add(resp.url)
             soup = BeautifulSoup(resp.text, "html.parser")
-            priority_tokens = ("sobre", "about", "equipa", "team", "leadership", "management", "contact", "empresa", "quem-somos", "inovacao", "innovation", "orgaos", "rd", "investigacao")
+            priority_tokens = (
+                "sobre", "about", "equipa", "equipo", "equipe", "team", "leadership", "management",
+                "contact", "kontakt", "contacto", "empresa", "quem-somos", "quienes-somos", "nosotros",
+                "inovacao", "innovacion", "innovation", "orgaos", "rd", "investigacao",
+                "impressum", "ueber-uns", "uber-uns", "unternehmen", "geschaeftsleitung", "leitung", "direction", "a-propos",
+            )
             for a in soup.select("a[href]"):
                 href = urllib.parse.urljoin(resp.url, a.get("href") or "")
                 low_href = href.lower()
@@ -920,21 +990,27 @@ def _source_corporate_website(domain: str, company_name: str) -> Dict[str, Any]:
                 parsed_href = urllib.parse.urlparse(href)
                 if domain in parsed_href.netloc.lower() and any(tok in low_href for tok in priority_tokens):
                     clean_url = f"{parsed_href.scheme}://{parsed_href.netloc}{parsed_href.path}"
-                    if clean_url not in pages_to_visit and len(pages_to_visit) < 6:
+                    if clean_url not in pages_to_visit and len(pages_to_visit) < 8:
                         pages_to_visit.append(clean_url)
 
         base_url = resolved_base or f"https://www.{domain}"
-        # Fallback de caminhos típicos se homepage não listou links
-        for suffix in ("/contactos", "/contacts", "/sobre", "/about", "/equipa", "/team"):
-            if len(pages_to_visit) >= 6:
+        if ctry == "CH":
+            fallback_suffixes = ("/impressum", "/team", "/management", "/ueber-uns", "/kontakt", "/about", "/equipe")
+        elif ctry == "ES":
+            fallback_suffixes = ("/equipo", "/nosotros", "/quienes-somos", "/empresa", "/contacto", "/about", "/team")
+        else:
+            fallback_suffixes = ("/contactos", "/contacts", "/sobre", "/about", "/equipa", "/team")
+        for suffix in fallback_suffixes:
+            if len(pages_to_visit) >= 8:
                 break
             cand_u = base_url + suffix
             if cand_u not in pages_to_visit:
                 pages_to_visit.append(cand_u)
 
+        phone_re = CH_PHONE_RE if ctry == "CH" else (ES_PHONE_RE if ctry == "ES" else PT_PHONE_RE)
         for url in pages_to_visit[:6]:
             try:
-                r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=5)
+                r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=(3, 4))
                 if r.status_code != 200:
                     continue
                 visited.add(url)
@@ -954,7 +1030,7 @@ def _source_corporate_website(domain: str, company_name: str) -> Dict[str, Any]:
                         if em_low not in nominal_emails:
                             nominal_emails.append(em_low)
 
-                for ph in PT_PHONE_RE.findall(text):
+                for ph in phone_re.findall(text):
                     ph_clean = re.sub(r"\s+", " ", ph.strip())
                     digits_only = re.sub(r"\D", "", ph_clean)
                     if digits_only.endswith("000000"):
@@ -969,6 +1045,13 @@ def _source_corporate_website(domain: str, company_name: str) -> Dict[str, Any]:
                 for p in _extract_people_from_html_text(text, company_name, url):
                     if p["full_name"].lower() not in seen_people:
                         seen_people.add(p["full_name"].lower())
+                        # Associar perfil LinkedIn encontrado na mesma página se corresponder ao nome
+                        p_tokens = [t for t in _strip_accents(p["full_name"]).lower().split() if len(t) >= 3]
+                        for li_u in linkedin_profiles:
+                            li_low = li_u.lower()
+                            if len(p_tokens) >= 2 and p_tokens[0] in li_low and p_tokens[-1] in li_low:
+                                p["linkedin_url"] = li_u
+                                break
                         candidates.append(p)
             except Exception:
                 continue
@@ -1000,12 +1083,13 @@ def _source_corporate_website(domain: str, company_name: str) -> Dict[str, Any]:
 def _source_orcid(company_name: str) -> Dict[str, Any]:
     t0 = time.time()
     candidates: List[Dict[str, Any]] = []
+    brand_q = _clean_brand_query(company_name)
     try:
         resp = requests.get(
             "https://pub.orcid.org/v3.0/expanded-search/",
-            params={"q": f'affiliation-org-name:"{company_name}"', "rows": 8},
+            params={"q": f'affiliation-org-name:"{brand_q}"', "rows": 8},
             headers={"Accept": "application/json", "User-Agent": "Science351-Enrichment/2.0"},
-            timeout=6,
+            timeout=(3, 5),
         )
         if resp.status_code != 200:
             return {"source": "ORCID Public API (Investigadores)", "status": f"http_{resp.status_code}", "candidates": [], "ms": int((time.time() - t0) * 1000)}
@@ -1057,11 +1141,12 @@ def _source_orcid(company_name: str) -> Dict[str, Any]:
 def _source_europepmc(company_name: str) -> Dict[str, Any]:
     t0 = time.time()
     candidates: List[Dict[str, Any]] = []
+    brand_q = _clean_brand_query(company_name)
     try:
         resp = requests.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
-            params={"query": f'AFF:"{company_name}"', "format": "json", "pageSize": 3, "resultType": "core"},
-            timeout=9,
+            params={"query": f'AFF:"{brand_q}"', "format": "json", "pageSize": 3, "resultType": "core"},
+            timeout=(3, 6),
         )
         if resp.status_code != 200:
             return {"source": "EuropePMC (Autores I&D)", "status": f"http_{resp.status_code}", "candidates": [], "ms": int((time.time() - t0) * 1000)}
@@ -1216,38 +1301,60 @@ def _source_github_org(company_name: str) -> Dict[str, Any]:
         return {"source": "GitHub Organizations", "status": "error", "error": str(exc)[:80], "domain": "", "candidates": [], "ms": int((time.time() - t0) * 1000)}
 
 
-def _probe_pt_domain_fallback(company_name: str) -> str:
-    """Se Clearbit/Wikidata/Web não descobrirem domínio, testa slugs .pt/.com diretos da empresa."""
+def _probe_pt_domain_fallback(company_name: str, country: str = "PT") -> str:
+    """Se Clearbit/Wikidata/Web não descobrirem domínio, testa slugs do país correto (nunca .pt para CH/ES)."""
+    ctry = (country or "PT").upper().strip()
     tokens = _core_company_tokens(company_name)
     if not tokens:
         return ""
-    slugs = []
     joined = "".join(tokens)
     dashed = "-".join(tokens)
-    if len(tokens) == 1:
-        slugs = [f"{tokens[0]}.pt", f"{tokens[0]}.com"]
+    if ctry == "CH":
+        tlds = (".ch", ".swiss", ".com")
+    elif ctry == "ES":
+        tlds = (".es", ".com")
     else:
-        slugs = [f"{joined}.pt", f"{dashed}.pt", f"{tokens[0]}.pt", f"{joined}.com"]
-    for dom in slugs[:4]:
+        tlds = (".pt", ".com")
+    slugs: List[str] = []
+    for tld in tlds:
+        if len(tokens) == 1:
+            slugs.append(f"{tokens[0]}{tld}")
+        else:
+            slugs.append(f"{joined}{tld}")
+            slugs.append(f"{dashed}{tld}")
+            if ctry == "PT":
+                slugs.append(f"{tokens[0]}{tld}")
+    for dom in slugs[:5]:
         mx_ok, _ = _check_domain_mx(dom)
         if mx_ok:
             return dom
     return ""
 
 
-def _source_google_news_executives(company_name: str) -> Dict[str, Any]:
+def _source_google_news_executives(company_name: str, country: str = "PT") -> Dict[str, Any]:
     t0 = time.time()
+    ctry = (country or "PT").upper().strip()
     candidates: List[Dict[str, Any]] = []
     try:
-        q = f'"{company_name}" (diretor OR CEO OR administrador OR inovação OR "I&D" OR responsável)'
-        url = f"https://news.google.com/rss/search?q={urllib.parse.quote(q)}&hl=pt-PT&gl=PT&ceid=PT:pt-150"
+        if ctry == "CH":
+            q = f'"{company_name}" (CEO OR Geschäftsführer OR CTO OR "Head of" OR Director OR Direktor OR Leiter)'
+            url = f"https://news.google.com/rss/search?q={urllib.parse.quote(q)}&hl=de-CH&gl=CH&ceid=CH:de"
+            src_label = "Imprensa CH (Google News)"
+        elif ctry == "ES":
+            q = f'"{company_name}" (director OR CEO OR "I+D" OR calidad OR packaging OR operaciones OR innovación)'
+            url = f"https://news.google.com/rss/search?q={urllib.parse.quote(q)}&hl=es-ES&gl=ES&ceid=ES:es"
+            src_label = "Imprensa ES (Google News)"
+        else:
+            q = f'"{company_name}" (diretor OR CEO OR administrador OR inovação OR "I&D" OR responsável)'
+            url = f"https://news.google.com/rss/search?q={urllib.parse.quote(q)}&hl=pt-PT&gl=PT&ceid=PT:pt-150"
+            src_label = "Imprensa PT (Google News)"
         resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=6)
         if resp.status_code != 200 or "<item>" not in resp.text:
-            return {"source": "Imprensa PT (Google News)", "status": "ok", "candidates": [], "ms": int((time.time() - t0) * 1000)}
+            return {"source": src_label, "status": "ok", "candidates": [], "ms": int((time.time() - t0) * 1000)}
 
         root = ET.fromstring(resp.text)
-        name_pat = r"([A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-záéíóúâêôãõç]{1,18}(?:\s+(?:de|da|do|dos|das|[A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-záéíóúâêôãõç]{1,20})){1,3})"
-        role_pat = r"(diretor(?:a)?(?:\s+de)?\s+(?:I&D|inovação|qualidade|geral|técnico|industrial|operações)|CEO|administrador(?:a)?|presidente)"
+        name_pat = r"([A-ZÁÉÍÓÚÂÊÔÃÕÇÄÖÜÑ][a-záéíóúâêôãõçäöüßñ]{1,18}(?:\s+(?:de|da|do|dos|das|von|van|der|del|[A-ZÁÉÍÓÚÂÊÔÃÕÇÄÖÜÑ][a-záéíóúâêôãõçäöüßñ]{1,20})){1,3})"
+        role_pat = r"(diretor(?:a)?(?:\s+de)?\s+(?:I&D|inovação|qualidade|geral|técnico|industrial|operações)|director(?:a)?(?:\s+de)?\s+(?:I\+D|innovación|calidad|general|técnico|industrial|operaciones|packaging)|Geschäftsführer(?:in)?|Direktor|Head\s+of\s+\w+|CEO|CTO|administrador(?:a)?|presidente)"
         seen = set()
 
         for item in root.findall("./channel/item")[:10]:
@@ -1270,13 +1377,13 @@ def _source_google_news_executives(company_name: str) -> Dict[str, Any]:
                         "email_status": "unverified",
                         "phone": "",
                         "linkedin_url": "",
-                        "source_name": "Imprensa PT (Google News)",
+                        "source_name": src_label,
                         "source_url": link,
                         "evidence_snippet": title[:180],
                     })
-        return {"source": "Imprensa PT (Google News)", "status": "ok", "candidates": candidates, "ms": int((time.time() - t0) * 1000)}
+        return {"source": src_label, "status": "ok", "candidates": candidates, "ms": int((time.time() - t0) * 1000)}
     except Exception as exc:
-        return {"source": "Imprensa PT (Google News)", "status": "error", "error": str(exc)[:80], "candidates": [], "ms": int((time.time() - t0) * 1000)}
+        return {"source": "Google News", "status": "error", "error": str(exc)[:80], "candidates": [], "ms": int((time.time() - t0) * 1000)}
 
 
 # ---------------------------------------------------------------------------
@@ -1290,6 +1397,7 @@ def _merge_and_score_candidates(
     email_pattern: str,
     nominal_emails: List[str],
     general_phone: str,
+    country: str = "PT",
 ) -> List[Dict[str, Any]]:
     merged: Dict[str, Dict[str, Any]] = {}
 
@@ -1362,9 +1470,19 @@ def _merge_and_score_candidates(
         if not item.get("phone") and general_phone:
             item["phone"] = general_phone
 
+    ctry = (country or "PT").upper().strip()
+
     def _rank_key(x: Dict[str, Any]) -> Tuple[int, int, int, int]:
         em = x.get("email", "")
         is_pub_corp = 1 if (x.get("email_status") == "verified_public" and _is_corporate_email(em)) else 0
+        if ctry == "CH":
+            # UWG Art. 3(1)(o): Na Suíça, priorizar candidatos com URL de LinkedIn + cargo técnico
+            return (
+                1 if x.get("linkedin_url") else 0,
+                x.get("fit_score", 0),
+                is_pub_corp,
+                1 if em else 0,
+            )
         return (
             x.get("fit_score", 0),
             is_pub_corp,
@@ -1376,13 +1494,18 @@ def _merge_and_score_candidates(
     return result
 
 
-def enrich_lead_decision_makers(lead_id: int, db_path: str = DB_PATH, overwrite_existing: bool = True) -> Dict[str, Any]:
+def enrich_lead_decision_makers(
+    lead_id: int,
+    db_path: str = DB_PATH,
+    overwrite_existing: bool = True,
+    use_serper: bool = False,
+) -> Dict[str, Any]:
     """
-    Executa o Waterfall Clay-like completo para uma lead:
+    Executa o Waterfall Clay-like completo para uma lead (country-aware PT/ES/CH):
     1) Descoberta de domínio + validação DNS MX
-    2) Recolha paralela multi-fonte (Wikidata, Website Corporativo, Web/LinkedIn, ORCID, EuropePMC, Imprensa PT)
-    3) Fusão, ranking por persona ideal para a Science 351 e inferência de email verificada por MX
-    4) Persistência em SQLite e atualização da lead quando aplicável
+    2) Recolha paralela multi-fonte (Wikidata, Website Corporativo, Web/LinkedIn, ORCID, EuropePMC, CrossRef, Imprensa)
+    3) Fusão, ranking por persona ideal (priorizando LinkedIn na Suíça por UWG Art. 3(1)(o))
+    4) Persistência e atualização da lead quando aplicável
     """
     init_enrichment_tables(db_path)
 
@@ -1396,6 +1519,7 @@ def enrich_lead_decision_makers(lead_id: int, db_path: str = DB_PATH, overwrite_
         return {"error": "Lead não encontrada", "lead_id": lead_id}
 
     company_name = row["company_name"]
+    country = (row["country"] or "PT").upper().strip() if "country" in row.keys() else "PT"
     existing_domain = _extract_domain(row["website"] or "")
     if not _is_clean_corporate_domain(existing_domain):
         existing_domain = ""
@@ -1408,12 +1532,12 @@ def enrich_lead_decision_makers(lead_id: int, db_path: str = DB_PATH, overwrite_
     with ThreadPoolExecutor(max_workers=8) as pool:
         f_cb = pool.submit(_source_clearbit_domain, company_name) if not existing_domain else None
         f_wd = pool.submit(_source_wikidata, company_name)
-        f_web = pool.submit(_source_web_domain_and_linkedin, company_name, existing_domain)
+        f_web = pool.submit(_source_web_domain_and_linkedin, company_name, existing_domain, country, use_serper)
         f_orcid = pool.submit(_source_orcid, company_name)
         f_epmc = pool.submit(_source_europepmc, company_name)
         f_xref = pool.submit(_source_crossref_authors, company_name)
         f_gh = pool.submit(_source_github_org, company_name)
-        f_gnews = pool.submit(_source_google_news_executives, company_name)
+        f_gnews = pool.submit(_source_google_news_executives, company_name, country)
 
         domain_candidates: List[str] = [existing_domain] if existing_domain else []
         if f_cb:
@@ -1471,13 +1595,13 @@ def enrich_lead_decision_makers(lead_id: int, db_path: str = DB_PATH, overwrite_
 
     discovered_domain = next((d for d in domain_candidates if _is_clean_corporate_domain(d)), "")
     if not discovered_domain:
-        discovered_domain = _probe_pt_domain_fallback(company_name)
+        discovered_domain = _probe_pt_domain_fallback(company_name, country=country)
         if discovered_domain:
-            sources_trace.append({"source": "DNS PT Slug Probe", "status": "ok", "domain": discovered_domain})
+            sources_trace.append({"source": f"DNS {country} Slug Probe", "status": "ok", "domain": discovered_domain})
 
     # Fase 2: Crawling ao website corporativo + validação MX em paralelo
     with ThreadPoolExecutor(max_workers=2) as pool2:
-        f_site = pool2.submit(_source_corporate_website, discovered_domain, company_name)
+        f_site = pool2.submit(_source_corporate_website, discovered_domain, company_name, country)
         f_mx = pool2.submit(_check_domain_mx, discovered_domain)
         res_site = f_site.result()
         mx_valid, mx_hosts = f_mx.result()
@@ -1504,7 +1628,7 @@ def enrich_lead_decision_makers(lead_id: int, db_path: str = DB_PATH, overwrite_
     general_emails = res_site.get("general_emails", [])
     phones = res_site.get("phones", [])
     email_pattern = _infer_email_pattern(nominal_emails) if nominal_emails else "first.last"
-    general_email = general_emails[0] if general_emails else (f"geral@{discovered_domain}" if discovered_domain and mx_valid else "")
+    general_email = general_emails[0] if general_emails else (f"info@{discovered_domain}" if country != "PT" and discovered_domain and mx_valid else (f"geral@{discovered_domain}" if discovered_domain and mx_valid else ""))
     general_phone = phones[0] if phones else ""
 
     ranked_candidates = _merge_and_score_candidates(
@@ -1514,6 +1638,7 @@ def enrich_lead_decision_makers(lead_id: int, db_path: str = DB_PATH, overwrite_
         email_pattern=email_pattern,
         nominal_emails=nominal_emails,
         general_phone=general_phone,
+        country=country,
     )
 
     now = datetime.now(timezone.utc).isoformat()
@@ -1605,8 +1730,8 @@ def enrich_lead_decision_makers(lead_id: int, db_path: str = DB_PATH, overwrite_
         if company_linkedin and not row_dict.get("contact_linkedin"):
             update_fields["contact_linkedin"] = company_linkedin
 
-    # Regra 4: Recalibrar Lead Score (0-100) após validação de decisor técnico & domínio PT
-    if "lead_score" in row_dict:
+    # Regra 4: Recalibrar Lead Score (0-100) após validação de decisor técnico & domínio PT (apenas PT; ES/CH usam pain_maturity)
+    if "lead_score" in row_dict and country == "PT":
         from .classifier import compute_calibrated_lead_score, detect_pt_funding_and_outsourcing_trigger
 
         has_problem = bool((row_dict.get("problem_summary") or "").strip())

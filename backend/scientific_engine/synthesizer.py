@@ -14,6 +14,7 @@ import requests
 
 from country_rules import get_fiscal_framework, get_tax_incentive_rule, normalize_iso_country_code
 from db_core import get_db_connection
+from lead_discovery.pain_maturity import OPEN_INNOVATION_SIGNAL_TYPE, extract_open_innovation_challenge
 
 from .cache import ensure_report_coherence, get_cached, save_feasibility_report, set_cached
 from .config import GEMINI_API_KEY, MIN_VERIFIED_SOURCES, MIN_VIABILITY_THRESHOLD
@@ -25,19 +26,34 @@ from .patent_fto import (
 from .cost_estimator import enrich_candidates_with_lower_cost_search, evaluate_candidate_cost
 from .gemini_router import call_best_lightweight_gemini, get_router_diagnostics
 from .connectors import (
+    AramisScientificConnector,
     ArxivConnector,
+    CameoClpReactivityConnector,
     CordisScientificConnector,
+    CoreApiConnector,
     CrossrefSearchConnector,
     CrossrefVerifier,
     DigitalCsicConnector,
+    DoraLib4riConnector,
+    EchaRegulatoryConnector,
+    EfsaOpenFoodToxConnector,
     EpoOpsConnector,
+    EthResearchCollectionConnector,
     EuropePMCConnector,
+    FraunhoferPublicaConnector,
+    InfoscienceEpflConnector,
     NasaNtrsConnector,
+    NistWebbookConnector,
     OepmInvenesConnector,
     OpenAlexConnector,
     PubChemConnector,
     PubMedConnector,
+    RcaapConnector,
     SemanticScholarConnector,
+    SwissregPatentConnector,
+    UsptoPatentsViewConnector,
+    WipoPatentscopeConnector,
+    ZenodoConnector,
 )
 from .knowledge_guardrails import (
     ANALYTICAL_BIO_FALLBACK_TESTS,
@@ -49,6 +65,7 @@ from .knowledge_guardrails import (
     check_thermal_compatibility,
     classify_validation_regime,
     detect_physical_contradictions,
+    evaluate_active_regulatory_filter,
     evaluate_sector_chemical_compliance,
     identify_substrate_domain,
     is_banned_chemical_name,
@@ -447,21 +464,62 @@ def _strip_generic_boilerplate(text: str, sector_key: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def build_open_innovation_rag_context(
+    lead_signals: Optional[List[Dict[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    """
+    Inspeciona `lead_signals` à procura de sinais com `signal_type == "Desafio de Inovação Aberta Ativo"`.
+    Quando presente, constrói o bloco estruturado de contexto científico e prompt para injeção no
+    Just-in-Time RAG (`DESAFIO PÚBLICO DE INOVAÇÃO ABERTA ATIVO: ...`) e inclusão em `feasibility_reports`.
+    """
+    challenge = extract_open_innovation_challenge(lead_signals)
+    if not challenge:
+        return None
+    title = challenge.get("title") or "Desafio de Inovação Aberta Ativo"
+    source_name = challenge.get("source_name") or "Portal de Inovação Aberta"
+    source_url = challenge.get("source_url") or ""
+    excerpt = challenge.get("excerpt") or ""
+    source_line = f"{source_name} ({source_url})" if source_url else source_name
+    prompt_block = (
+        "DESAFIO PÚBLICO DE INOVAÇÃO ABERTA ATIVO:\n"
+        f"- Título do Desafio: {title}\n"
+        f"- Portal / Fonte: {source_line}\n"
+        f"- Texto Técnico do Chamamento: {excerpt or title}\n"
+        "DIRETRIZ PRIORITÁRIA: A formulação candidata, o resumo executivo e a seleção de ensaios devem "
+        "responder diretamente aos requisitos técnicos deste chamamento público de Inovação Aberta."
+    )
+    query_enrichment = f"{title} {excerpt[:240]}".strip()
+    return {
+        "active": True,
+        "signal_type": OPEN_INNOVATION_SIGNAL_TYPE,
+        "title": title,
+        "source_name": source_name,
+        "source_url": source_url,
+        "excerpt": excerpt,
+        "prompt_block": prompt_block,
+        "query_enrichment": query_enrichment,
+    }
+
+
 def _build_domain_queries(
     substrate: str,
     challenge: str,
     directive: str,
     domain: str,
     regime: Optional[Dict[str, Any]] = None,
+    open_innovation_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
     Constrói queries científicas ancoradas no setor/regime ativo (Matriz 8 Setores) e no desafio
     concreto, bloqueando contaminação cruzada de literatura (ex.: paper food packaging em têxteis).
+    Quando existe um Desafio Público de Inovação Aberta Ativo, injeta o título e texto técnico na query.
     """
     sector_key = (regime or {}).get("sector_key", "")
     clean_substrate = _strip_generic_boilerplate(substrate, sector_key)
-    clean_challenge = _strip_generic_boilerplate(challenge, sector_key)
-    en_base = _translate_to_english_keywords(f"{clean_substrate} {clean_challenge}".strip() or challenge)
+    oi_enrichment = str((open_innovation_context or {}).get("query_enrichment") or "").strip()
+    combined_challenge = f"{challenge} {oi_enrichment}".strip() if oi_enrichment else challenge
+    clean_challenge = _strip_generic_boilerplate(combined_challenge, sector_key)
+    en_base = _translate_to_english_keywords(f"{clean_substrate} {clean_challenge}".strip() or combined_challenge)
     low_all = f"{clean_substrate} {clean_challenge} {directive}".lower()
 
     base_tokens = en_base.split()[:5]
@@ -554,7 +612,7 @@ def _build_domain_queries(
     val_q = re.sub(r"\s+", " ", val_q).strip()
     combined_q = re.sub(r"\s+", " ", combined_q).strip()
 
-    return {
+    out_queries: Dict[str, Any] = {
         "chemistry": chem_q,
         "validation": val_q,
         "validation_tag": val_tag,
@@ -563,6 +621,17 @@ def _build_domain_queries(
         "sector_fallback": default_anchor,
         "en_tokens": f"{en_base} {chem_q} {val_q}".strip(),
     }
+    if open_innovation_context and open_innovation_context.get("active"):
+        oi_en = _translate_to_english_keywords(str(open_innovation_context.get("query_enrichment") or ""))
+        if oi_en:
+            oi_extra_toks = [t for t in oi_en.split() if t not in out_queries["chemistry"].lower()][:2]
+            if oi_extra_toks:
+                out_queries["chemistry"] = f"{out_queries['chemistry']} {' '.join(oi_extra_toks)}".strip()
+                out_queries["combined"] = f"{out_queries['combined']} {' '.join(oi_extra_toks)}".strip()
+            out_queries["en_tokens"] = f"{out_queries['en_tokens']} {oi_en}".strip()
+        out_queries["open_innovation_injected"] = True
+        out_queries["open_innovation_title"] = str(open_innovation_context.get("title") or "")
+    return out_queries
 
 
 def _paper_full_text(paper: Dict[str, Any]) -> str:
@@ -1009,10 +1078,13 @@ def _evaluate_ghs_and_polarity(
     pubchem_map: Dict[str, Dict[str, Any]],
     problem_context: str,
     regime: Optional[Dict[str, Any]] = None,
+    echa_screening: Optional[Dict[str, Any]] = None,
+    efsa_screening: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[str], List[str], float, float]:
     """
-    Avalia perigosidade real (GHS PubChem PUG-View), regras químicas setoriais (ex.: isenção
-    de sílica amorfa SiO2 no Setor 4; bloqueio H360/H361/H370/H372 no Setor 6) e afinidade XLogP.
+    Avalia perigosidade real (GHS PubChem PUG-View), filtro regulatório ativo ECHA/EFSA
+    (PFAS, D4/D5/D6, CMR H360/H361, ftalatos, BPA, microplásticos Entrada 78), regras setoriais
+    (ex.: isenção de sílica amorfa SiO2 no Setor 4) e afinidade XLogP.
     Devolve: (severe_cmr_reasons, safety_warnings, reg_deduction, polarity_bonus).
     """
     low_ctx = problem_context.lower()
@@ -1034,10 +1106,22 @@ def _evaluate_ghs_and_polarity(
             sector_regime=regime,
             pubchem_map=pubchem_map,
             process_context=problem_context,
+            echa_screening=echa_screening,
+            efsa_screening=efsa_screening,
         )
         exempted_set = {a.lower() for a in compliance.get("exempted_cmr_agents", [])}
         cmr_blocks.extend(compliance.get("blocked_reasons", []))
         warnings.extend(compliance.get("warnings", []))
+    else:
+        active_reg = evaluate_active_regulatory_filter(
+            agents=agents,
+            problem_context=problem_context,
+            pubchem_map=pubchem_map,
+            echa_screening=echa_screening,
+            efsa_screening=efsa_screening,
+        )
+        cmr_blocks.extend(active_reg.get("blocked_reasons", []))
+        warnings.extend(active_reg.get("warnings", []))
 
     for ag in agents:
         if ag.lower() in exempted_set:
@@ -1048,7 +1132,9 @@ def _evaluate_ghs_and_polarity(
         ghs = pc.get("ghs") or {}
         h_codes = ghs.get("h_codes") or []
         if ghs.get("severe_cmr") and is_sensitive_app:
-            cmr_blocks.append(f"Agente '{ag}' sinalizado no PubChem GHS com frases CMR críticas ({', '.join(h_codes[:4])}).")
+            msg = f"Agente '{ag}' sinalizado no PubChem GHS com frases CMR críticas ({', '.join(h_codes[:4])})."
+            if msg not in cmr_blocks:
+                cmr_blocks.append(msg)
         elif ghs.get("severe_cmr"):
             reg_deduction += 16.0
             warnings.append(f"Alerta GHS CMR para '{ag}' ({', '.join(h_codes[:3])}): exige encapsulamento/controlo rigoroso de migração.")
@@ -1283,14 +1369,21 @@ def _build_candidates(
     pubchem_map: Dict[str, Dict[str, Any]],
     problem_context: str,
     quant_metrics: Optional[List[str]] = None,
+    echa_screening: Optional[Dict[str, Any]] = None,
+    efsa_screening: Optional[Dict[str, Any]] = None,
+    nist_thermochemistry: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Constrói combinações candidatas concorrentes com base em co-ocorrência experimental real,
-    GHS/polaridade PubChem, limitações extraídas dos artigos e RTCs da Science 351.
+    GHS/polaridade PubChem, filtro regulatório ativo ECHA/EFSA, termoquímica NIST,
+    limitações extraídas dos artigos e RTCs da Science 351.
     """
     candidates: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
     selected_tests = _select_relevant_tests(domain, regime, substrate, challenge, val_hits)
+    echa_results = (echa_screening or {}).get("results") or {}
+    efsa_results = (efsa_screening or {}).get("results") or {}
+    nist_map = nist_thermochemistry or {}
 
     chem_desc_map = {k: (pt_name, role) for k, pt_name, role in CHEMICAL_LEXICON}
     sig_desc_map = {k: desc for k, desc in (MECHANICAL_LEXICON + ANALYTICAL_LEXICON)}
@@ -1318,12 +1411,18 @@ def _build_candidates(
             problem_context,
         )
         cmr_blocks, ghs_warnings, ghs_ded, pol_bonus = _evaluate_ghs_and_polarity(
-            top_chems, domain, pubchem_map, problem_context, regime=regime
+            top_chems,
+            domain,
+            pubchem_map,
+            problem_context,
+            regime=regime,
+            echa_screening=echa_screening,
+            efsa_screening=efsa_screening,
         )
         if reg_violations or cmr_blocks:
             rejected.append({
                 "candidate_title": f"Rota Extraída da Literatura: {', '.join(comp_names[:3])}",
-                "reason": "Bloqueio Regulatório / GHS CMR: " + "; ".join(reg_violations + cmr_blocks),
+                "reason": "Bloqueio Regulatório Ativo (ECHA/EFSA / GHS CMR): " + "; ".join(reg_violations + cmr_blocks),
             })
             continue
 
@@ -1411,6 +1510,11 @@ def _build_candidates(
                         "scientific_key": a,
                         "role": chem_desc_map[a][1] if a in chem_desc_map else "Composto emergente identificado na literatura/conceitos OpenAlex",
                         "pubchem": pubchem_map.get(a),
+                        "nist_thermochemistry": nist_map.get(a),
+                        "regulatory_screening": {
+                            "echa_status": (echa_results.get(a) or {}).get("status", "PASS"),
+                            "efsa_status": (efsa_results.get(a) or {}).get("status", "PASS"),
+                        },
                     }
                     for a in top_chems
                 ],
@@ -1464,12 +1568,18 @@ def _build_candidates(
             problem_context,
         )
         cmr_blocks, ghs_warnings, ghs_ded, pol_bonus = _evaluate_ghs_and_polarity(
-            agents, domain, pubchem_map, problem_context, regime=regime
+            agents,
+            domain,
+            pubchem_map,
+            problem_context,
+            regime=regime,
+            echa_screening=echa_screening,
+            efsa_screening=efsa_screening,
         )
         if reg_violations or cmr_blocks:
             rejected.append({
                 "candidate_title": rtc["title"],
-                "reason": "Bloqueio Regulatório / GHS CMR: " + "; ".join(reg_violations + cmr_blocks),
+                "reason": "Bloqueio Regulatório Ativo (ECHA/EFSA / GHS CMR): " + "; ".join(reg_violations + cmr_blocks),
             })
             continue
 
@@ -1557,6 +1667,11 @@ def _build_candidates(
                         "scientific_key": a,
                         "role": chem_desc_map[a][1] if a in chem_desc_map else "Agente funcional identificado na literatura",
                         "pubchem": pubchem_map.get(a),
+                        "nist_thermochemistry": nist_map.get(a),
+                        "regulatory_screening": {
+                            "echa_status": (echa_results.get(a) or {}).get("status", "PASS"),
+                            "efsa_status": (efsa_results.get(a) or {}).get("status", "PASS"),
+                        },
                     }
                     for a in agents
                 ],
@@ -1596,6 +1711,67 @@ def _build_candidates(
     return top_candidates, rejected
 
 
+def _build_gemini_synthesis_prompt(
+    substrate: str,
+    challenge: str,
+    directive: str,
+    cand_pack: List[Dict[str, Any]],
+    evidence_pack: List[Dict[str, Any]],
+    quant_metrics: Optional[List[str]] = None,
+    regime: Optional[Dict[str, Any]] = None,
+    open_innovation_context: Optional[Dict[str, Any]] = None,
+) -> str:
+    sector_key = (regime or {}).get("sector_key", "")
+    sector_name = (regime or {}).get("sector_name", "Domínio Industrial Geral")
+    cost_unit = (regime or {}).get("cost_unit", "€/kg")
+    req_mech = bool((regime or {}).get("requires_mechanics", True))
+    sector_rules = (
+        f"5. CONTEXTO SETORIAL OBRIGATÓRIO: Setor={sector_name} ({sector_key}); Unidade de Custo={cost_unit}; "
+        f"Exige Ensaios Mecânicos={'SIM (PROIBIDO escrever dispensa mecânica ou Sem ensaios mecânicos estruturais)' if req_mech else 'NÃO (foco analítico/estabilidade/OECD)'}.\n"
+    )
+    if sector_key not in ("sector_1_paper_board", "sector_8b_food_packaging", ""):
+        sector_rules += "6. PROIBIDO mencionar 'paper food packaging', 'TAPPI T559', 'Cobb60' ou '€/m² de papel'.\n"
+    if sector_key == "sector_5_coatings_resins_adhesives" and any(w in f"{substrate} {challenge}".lower() for w in ("madeira", "wood", "ambiente", "ambient", "arquitet")):
+        sector_rules += "7. Substrato madeira/cura ambiente: PROIBIDO recomendar cura térmica em estufa a 190 °C.\n"
+    if sector_key == "sector_6_cosmetics_detergents":
+        sector_rules += "7. Cosmética/Detergentes: PROIBIDO recomendar ciclossiloxanos D4/D5/D6 ou microplásticos acrílicos.\n"
+
+    oi_prompt_section = ""
+    if open_innovation_context and open_innovation_context.get("prompt_block"):
+        oi_prompt_section = f"\n{open_innovation_context['prompt_block']}\n\n"
+
+    return (
+        "És o Diretor Científico (PhD em Química de Polímeros e Engenharia de Materiais) da Science 351.\n"
+        "REGRAS ANTI-ALUCINAÇÃO INVIOLÁVEIS:\n"
+        "1. Responde APENAS em JSON válido.\n"
+        "2. NÃO inventes nenhum DOI, concentração, composto químico, preço ou artigo fora dos dados fornecidos abaixo.\n"
+        "3. Compara objetivamente os candidatos concorrentes em termos de trade-off (desempenho vs. risco GHS/regulatório vs. patamar de custo/ensaios vs. TRL) e justifica PORQUE a melhor rota compensa (ou quando uma alternativa de menor custo é preferível).\n"
+        "4. Se a evidência fornecida claramente NÃO resolver o problema físico/químico ou tiver bloqueio severo, define 'confirm_viable': false.\n"
+        "8. REGRAS PARA 'discovery_questions' (Requisitos de Processo & Caderno de Encargos a recolher com o cliente): "
+        "gera exatamente 4 perguntas curtas e práticas sobre (1) condições reais das linhas de produção atuais do cliente "
+        "(temperaturas máximas, equipamentos de extrusão/injeção/revestimento disponíveis), (2) especificações técnicas mínimas "
+        "exigidas pelo produto ou cliente final (MFI alvo, resistência mecânica, barreira, selagem térmica), "
+        "(3) restrições regulatórias ou de homologação específicas (contacto alimentar, compostabilidade, normas setoriais, % mínima de PCR) "
+        "e (4) volume anual estimado ou janela temporal de entrada em produção industrial. "
+        "PROIBIDO perguntar ao cliente a solução química, proporções em wt%, escolha de aditivos/compatibilizantes ou parâmetros ótimos de formulação/processo "
+        "(descobrir a formulação ótima é o serviço de I&D da Science 351).\n"
+        f"{LLM_PATENT_FTO_POLICY_BLOCK}"
+        f"{sector_rules}\n"
+        f"Problema industrial:\n- Substrato: {substrate}\n- Desafio: {challenge}\n- Diretiva: {directive}\n"
+        f"{oi_prompt_section}"
+        f"Métricas experimentais detetadas na literatura:\n{json.dumps(quant_metrics or [], ensure_ascii=False)}\n\n"
+        f"Candidatos pré-validados e perfis PubChem/GHS:\n{json.dumps(cand_pack, ensure_ascii=False)}\n\n"
+        f"Evidência científica verificada (abstracts + excerto Open Access full-text):\n{json.dumps(evidence_pack, ensure_ascii=False)}\n\n"
+        "Devolve JSON exato com as chaves:\n"
+        '{"confirm_viable": true/false, '
+        '"executive_summary": "Síntese comparativa explicando a melhor rota vs. alternativas e trade-offs, citando DOIs permitidos.", '
+        '"candidate_notes": [{"id": "...", "chemical_rationale": "...", "mechanical_rationale": "...", '
+        '"why_this_mixture": "Explicação científica profunda do mecanismo da mistura e compatibilidade química/GHS.", '
+        '"why_these_tests": "Explicação do porquê dos ensaios recomendados e normas ASTM/ISO/VDA/SATRA/OECD do setor."}], '
+        '"discovery_questions": ["q1_linha_producao", "q2_especificacoes_minimas", "q3_homologacao_regulacao", "q4_volume_janela"]}'
+    )
+
+
 def _refine_with_gemini_grounded(
     substrate: str,
     challenge: str,
@@ -1604,6 +1780,7 @@ def _refine_with_gemini_grounded(
     verified_papers: List[Dict[str, Any]],
     quant_metrics: Optional[List[str]] = None,
     regime: Optional[Dict[str, Any]] = None,
+    open_innovation_context: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
     Opção B (Híbrida Estritamente Fundamentada — Deep Comparative Reasoning):
@@ -1651,49 +1828,15 @@ def _refine_with_gemini_grounded(
         for c in candidates
     ]
 
-    sector_key = (regime or {}).get("sector_key", "")
-    sector_name = (regime or {}).get("sector_name", "Domínio Industrial Geral")
-    cost_unit = (regime or {}).get("cost_unit", "€/kg")
-    req_mech = bool((regime or {}).get("requires_mechanics", True))
-    sector_rules = (
-        f"5. CONTEXTO SETORIAL OBRIGATÓRIO: Setor={sector_name} ({sector_key}); Unidade de Custo={cost_unit}; "
-        f"Exige Ensaios Mecânicos={'SIM (PROIBIDO escrever dispensa mecânica ou Sem ensaios mecânicos estruturais)' if req_mech else 'NÃO (foco analítico/estabilidade/OECD)'}.\n"
-    )
-    if sector_key not in ("sector_1_paper_board", "sector_8b_food_packaging", ""):
-        sector_rules += "6. PROIBIDO mencionar 'paper food packaging', 'TAPPI T559', 'Cobb60' ou '€/m² de papel'.\n"
-    if sector_key == "sector_5_coatings_resins_adhesives" and any(w in f"{substrate} {challenge}".lower() for w in ("madeira", "wood", "ambiente", "ambient", "arquitet")):
-        sector_rules += "7. Substrato madeira/cura ambiente: PROIBIDO recomendar cura térmica em estufa a 190 °C.\n"
-    if sector_key == "sector_6_cosmetics_detergents":
-        sector_rules += "7. Cosmética/Detergentes: PROIBIDO recomendar ciclossiloxanos D4/D5/D6 ou microplásticos acrílicos.\n"
-
-    prompt = (
-        "És o Diretor Científico (PhD em Química de Polímeros e Engenharia de Materiais) da Science 351.\n"
-        "REGRAS ANTI-ALUCINAÇÃO INVIOLÁVEIS:\n"
-        "1. Responde APENAS em JSON válido.\n"
-        "2. NÃO inventes nenhum DOI, concentração, composto químico, preço ou artigo fora dos dados fornecidos abaixo.\n"
-        "3. Compara objetivamente os candidatos concorrentes em termos de trade-off (desempenho vs. risco GHS/regulatório vs. patamar de custo/ensaios vs. TRL) e justifica PORQUE a melhor rota compensa (ou quando uma alternativa de menor custo é preferível).\n"
-        "4. Se a evidência fornecida claramente NÃO resolver o problema físico/químico ou tiver bloqueio severo, define 'confirm_viable': false.\n"
-        "8. REGRAS PARA 'discovery_questions' (Requisitos de Processo & Caderno de Encargos a recolher com o cliente): "
-        "gera exatamente 4 perguntas curtas e práticas sobre (1) condições reais das linhas de produção atuais do cliente "
-        "(temperaturas máximas, equipamentos de extrusão/injeção/revestimento disponíveis), (2) especificações técnicas mínimas "
-        "exigidas pelo produto ou cliente final (MFI alvo, resistência mecânica, barreira, selagem térmica), "
-        "(3) restrições regulatórias ou de homologação específicas (contacto alimentar, compostabilidade, normas setoriais, % mínima de PCR) "
-        "e (4) volume anual estimado ou janela temporal de entrada em produção industrial. "
-        "PROIBIDO perguntar ao cliente a solução química, proporções em wt%, escolha de aditivos/compatibilizantes ou parâmetros ótimos de formulação/processo "
-        "(descobrir a formulação ótima é o serviço de I&D da Science 351).\n"
-        f"{LLM_PATENT_FTO_POLICY_BLOCK}"
-        f"{sector_rules}\n"
-        f"Problema industrial:\n- Substrato: {substrate}\n- Desafio: {challenge}\n- Diretiva: {directive}\n\n"
-        f"Métricas experimentais detetadas na literatura:\n{json.dumps(quant_metrics or [], ensure_ascii=False)}\n\n"
-        f"Candidatos pré-validados e perfis PubChem/GHS:\n{json.dumps(cand_pack, ensure_ascii=False)}\n\n"
-        f"Evidência científica verificada (abstracts + excerto Open Access full-text):\n{json.dumps(evidence_pack, ensure_ascii=False)}\n\n"
-        "Devolve JSON exato com as chaves:\n"
-        '{"confirm_viable": true/false, '
-        '"executive_summary": "Síntese comparativa explicando a melhor rota vs. alternativas e trade-offs, citando DOIs permitidos.", '
-        '"candidate_notes": [{"id": "...", "chemical_rationale": "...", "mechanical_rationale": "...", '
-        '"why_this_mixture": "Explicação científica profunda do mecanismo da mistura e compatibilidade química/GHS.", '
-        '"why_these_tests": "Explicação do porquê dos ensaios recomendados e normas ASTM/ISO/VDA/SATRA/OECD do setor."}], '
-        '"discovery_questions": ["q1_linha_producao", "q2_especificacoes_minimas", "q3_homologacao_regulacao", "q4_volume_janela"]}'
+    prompt = _build_gemini_synthesis_prompt(
+        substrate=substrate,
+        challenge=challenge,
+        directive=directive,
+        cand_pack=cand_pack,
+        evidence_pack=evidence_pack,
+        quant_metrics=quant_metrics,
+        regime=regime,
+        open_innovation_context=open_innovation_context,
     )
 
     raw_text, used_model = call_best_lightweight_gemini(
@@ -1735,6 +1878,9 @@ def _filter_clean_pain_signals(lead_signals: List[Dict[str, Any]]) -> List[Dict[
         t = str(sig.get("title") or "").strip()
         ex = str(sig.get("excerpt") or "").strip()
         u = str(sig.get("source_url") or "").strip()
+        if st == OPEN_INNOVATION_SIGNAL_TYPE:
+            clean.append(sig)
+            continue
         if st == "Conta-Alvo Seed PT" or t.lower().startswith("atividade industrial (tier"):
             continue
         if is_noisy_market_signal(st, t, ex, source_url=u, source_name=sn)[0]:
@@ -2199,6 +2345,8 @@ def _sanitize_and_regenerate_report(
     coherence = validate_synthesis_coherence(report, regime)
     if coherence.get("valid"):
         report["validation_coherence"] = coherence
+        if lead_signals and not report.get("open_innovation_context"):
+            report["open_innovation_context"] = build_open_innovation_rag_context(lead_signals)
         return report
 
     sector_key = str(regime.get("sector_key") or "")
@@ -2283,6 +2431,8 @@ def _sanitize_and_regenerate_report(
     report["synthesis_mode"] = "deterministic_coherence_regenerated"
     rechecked = validate_synthesis_coherence(report, regime)
     report["validation_coherence"] = rechecked
+    if lead_signals and not report.get("open_innovation_context"):
+        report["open_innovation_context"] = build_open_innovation_rag_context(lead_signals)
     return report
 
 
@@ -2312,10 +2462,12 @@ def analyze_feasibility(
     )
     effective_country = (lead_ctx.get("country") or "PT").strip().upper()
     effective_signals = lead_signals if lead_signals is not None else (lead_ctx.get("lead_signals") or [])
+    open_innovation_context = build_open_innovation_rag_context(effective_signals)
+    oi_extra_txt = (open_innovation_context or {}).get("query_enrichment", "")
 
-    full_problem_text = f"{substrate} {challenge} {directive} {regulatory_trigger} {effective_sector} {effective_cae}"
+    full_problem_text = f"{substrate} {challenge} {oi_extra_txt} {directive} {regulatory_trigger} {effective_sector} {effective_cae}".strip()
     domain = identify_substrate_domain(
-        f"{substrate} {challenge}",
+        f"{substrate} {challenge} {oi_extra_txt}".strip(),
         cae=effective_cae,
         sector=effective_sector,
         company_name=effective_company,
@@ -2329,7 +2481,7 @@ def analyze_feasibility(
         )
     regime = classify_validation_regime(
         substrate,
-        challenge,
+        f"{challenge} {oi_extra_txt}".strip() if oi_extra_txt else challenge,
         domain,
         cae=effective_cae,
         sector=effective_sector,
@@ -2337,10 +2489,17 @@ def analyze_feasibility(
     )
     domain = regime.get("domain") or domain
     contradictions = detect_physical_contradictions(full_problem_text)
-    queries = _build_domain_queries(substrate, challenge, directive, domain, regime)
+    queries = _build_domain_queries(
+        substrate,
+        challenge,
+        directive,
+        domain,
+        regime,
+        open_innovation_context=open_innovation_context,
+    )
     problem_tokens = [t.lower() for t in re.findall(r"[a-zA-Z0-9\-]{3,}", queries["en_tokens"])]
 
-    # 1. Ronda 1: Pesquisa Paralela Alargada Multi-Fonte (com redundância Crossref Search + PubMed + OpenAlex + S2 + EPMC + arXiv + NTRS)
+    # 1. Ronda 1: Pesquisa Paralela Alargada Multi-Fonte (Pool Científico Global PT + ES + CH — ZERO Serper)
     oa = OpenAlexConnector()
     cr_search = CrossrefSearchConnector()
     s2 = SemanticScholarConnector()
@@ -2352,38 +2511,74 @@ def analyze_feasibility(
     csic = DigitalCsicConnector()
     oepm = OepmInvenesConnector()
     cordis_sci = CordisScientificConnector()
+    aramis_ch = AramisScientificConnector()
+    eth_rc = EthResearchCollectionConnector()
+    dora_lib = DoraLib4riConnector()
+    epfl_info = InfoscienceEpflConnector()
+    zenodo = ZenodoConnector()
+    wipo_ps = WipoPatentscopeConnector()
+    swissreg = SwissregPatentConnector()
+    rcaap_pt = RcaapConnector()
+    fraunhofer = FraunhoferPublicaConnector()
+    core_api = CoreApiConnector()
+    uspto_pv = UsptoPatentsViewConnector()
 
     raw_papers: List[Dict[str, Any]] = []
     sources_audit: List[Dict[str, Any]] = []
 
-    # Pool Científico & Patentes GLOBAL (agnóstico ao país da lead)
-    with ThreadPoolExecutor(max_workers=11) as pool:
+    # Pool Científico & Patentes GLOBAL (25 bases — agnóstico ao país da lead, execução paralela)
+    with ThreadPoolExecutor(max_workers=22) as pool:
         futures = {
-            pool.submit(oa.search, queries["chemistry"], 12, "chemistry"): "OpenAlex Chem",
-            pool.submit(oa.search, queries["validation"], 10, queries["validation_tag"]): "OpenAlex Val",
-            pool.submit(cr_search.search, queries["chemistry"], 10, "chemistry"): "Crossref Search Chem",
-            pool.submit(s2.search, queries["combined"], 10): "Semantic Scholar",
-            pool.submit(epmc.search, queries["chemistry"], 10): "Europe PMC",
-            pool.submit(pm.search, queries["chemistry"], 8): "NCBI PubMed",
-            pool.submit(arxiv.search, queries["combined"], 4): "arXiv",
-            pool.submit(csic.search, queries["chemistry"], 5): "DIGITAL.CSIC",
-            pool.submit(cordis_sci.search, queries["chemistry"], 5): "CORDIS UE (I&D Global)",
+            pool.submit(oa.search, queries["chemistry"], 12, "chemistry"): ("openalex", "OpenAlex Chem"),
+            pool.submit(oa.search, queries["validation"], 10, queries["validation_tag"]): ("openalex", "OpenAlex Val"),
+            pool.submit(cr_search.search, queries["chemistry"], 10, "chemistry"): ("crossref", "Crossref Search Chem"),
+            pool.submit(s2.search, queries["combined"], 10): ("semantic_scholar", "Semantic Scholar"),
+            pool.submit(epmc.search, queries["chemistry"], 10): ("europe_pmc", "Europe PMC"),
+            pool.submit(pm.search, queries["chemistry"], 8): ("pubmed", "NCBI PubMed"),
+            pool.submit(arxiv.search, queries["combined"], 4): ("arxiv", "arXiv"),
+            pool.submit(csic.search, queries["chemistry"], 5): ("digital_csic", "DIGITAL.CSIC"),
+            pool.submit(cordis_sci.search, queries["chemistry"], 5): ("cordis_eu", "CORDIS UE (I&D Global)"),
+            pool.submit(aramis_ch.search, queries["chemistry"], 4): ("aramis_ch", AramisScientificConnector.SOURCE_NAME),
+            pool.submit(eth_rc.search, queries["chemistry"], 4): ("eth_research", EthResearchCollectionConnector.SOURCE_NAME),
+            pool.submit(dora_lib.search, queries["chemistry"], 4): ("dora_lib4ri", DoraLib4riConnector.SOURCE_NAME),
+            pool.submit(epfl_info.search, queries["chemistry"], 4): ("infoscience_epfl", InfoscienceEpflConnector.SOURCE_NAME),
+            pool.submit(zenodo.search, queries["chemistry"], 4): ("zenodo", ZenodoConnector.SOURCE_NAME),
+            pool.submit(wipo_ps.search, queries["chemistry"], 4): ("wipo_patentscope", WipoPatentscopeConnector.SOURCE_NAME),
+            pool.submit(swissreg.search, queries["chemistry"], 4): ("swissreg_ipi", SwissregPatentConnector.SOURCE_NAME),
+            pool.submit(rcaap_pt.search, queries["chemistry"], 4): ("rcaap_pt", RcaapConnector.SOURCE_NAME),
+            pool.submit(fraunhofer.search, queries["chemistry"], 4): ("fraunhofer_publica", FraunhoferPublicaConnector.SOURCE_NAME),
+            pool.submit(core_api.search, queries["chemistry"], 4): ("core_api", CoreApiConnector.SOURCE_NAME),
+            pool.submit(uspto_pv.search, queries["chemistry"], 4): ("uspto_patentsview", UsptoPatentsViewConnector.SOURCE_NAME),
         }
         if regime["id"] != "chemical_analytical_bio":
-            futures[pool.submit(ntrs.search, queries["validation"], 5)] = "NASA NTRS"
+            futures[pool.submit(ntrs.search, queries["validation"], 5)] = ("nasa_ntrs", "NASA NTRS")
         if queries.get("sector_fallback") and queries["sector_fallback"].lower() != queries["chemistry"].lower():
-            futures[pool.submit(oa.search, queries["sector_fallback"], 8, "chemistry")] = "OpenAlex Sector Anchor"
+            futures[pool.submit(oa.search, queries["sector_fallback"], 8, "chemistry")] = ("openalex", "OpenAlex Sector Anchor")
         epo_configured = epo.status_info().get("status") == "configured"
         if epo_configured:
-            futures[pool.submit(epo.search, queries["chemistry"], 6)] = "EPO OPS (Patentes EU)"
-            futures[pool.submit(oepm.search, queries["chemistry"], 5)] = "OEPM / INVENES"
+            futures[pool.submit(epo.search, queries["chemistry"], 6)] = ("epo_ops", "EPO OPS (Patentes EU)")
+            futures[pool.submit(oepm.search, queries["chemistry"], 5)] = ("oepm_invenes", "OEPM / INVENES")
         for fut in as_completed(futures):
-            papers, audit = fut.result()
-            raw_papers.extend(papers)
-            sources_audit.append(audit)
+            prov_id, label = futures[fut]
+            try:
+                papers, audit = fut.result()
+                if isinstance(audit, dict) and not audit.get("provider"):
+                    audit["provider"] = prov_id
+                raw_papers.extend(papers)
+                sources_audit.append(audit)
+            except Exception as exc:
+                sources_audit.append({
+                    "provider": prov_id,
+                    "source": label,
+                    "status": "error",
+                    "error": str(exc)[:180],
+                    "count": 0,
+                })
 
     if not epo_configured:
-        sources_audit.append(epo.status_info())
+        epo_aud = epo.status_info()
+        epo_aud["provider"] = "epo_ops"
+        sources_audit.append(epo_aud)
 
     # Deduplicação inicial para selecionar alvos da Ronda 2 (Snowballing + Full-Text)
     dedup_r1: Dict[str, Dict[str, Any]] = {}
@@ -2530,7 +2725,12 @@ def analyze_feasibility(
             if cr.get("year"):
                 paper["year"] = cr["year"]
             return paper
-        if paper["source"].startswith("OpenAlex") or paper["source"].startswith("Semantic Scholar") or paper["source"] == "Europe PMC":
+        if (
+            paper["source"].startswith("OpenAlex")
+            or paper["source"].startswith("Semantic Scholar")
+            or paper["source"] == "Europe PMC"
+            or paper.get("provider") in ("aramis_ch", "eth_research", "dora_lib4ri", "infoscience_epfl", "zenodo", "wipo_patentscope", "swissreg_ipi")
+        ):
             paper["doi_verified"] = False
             return paper
         return {}
@@ -2590,10 +2790,69 @@ def analyze_feasibility(
                 pubchem_map[cname] = info
 
     sources_audit.append({
+        "provider": "pubchem",
         "source": "PubChem (Identidade + Polaridade XLogP + GHS)",
         "status": "ok",
         "count": len(pubchem_map),
     })
+
+    # 4b. Termoquímica (NIST) + Filtro Regulatório Ativo (ECHA SVHC + EFSA OpenFoodTox) + Reatividade (CAMEO NOAA / ECHA CLP) em paralelo
+    nist_conn = NistWebbookConnector()
+    echa_conn = EchaRegulatoryConnector()
+    efsa_conn = EfsaOpenFoodToxConnector()
+    cameo_conn = CameoClpReactivityConnector()
+
+    nist_map: Dict[str, Dict[str, Any]] = {}
+    echa_summary: Dict[str, Any] = {"provider": "echa_reach", "source": EchaRegulatoryConnector.SOURCE_NAME, "screened_count": 0, "blocked_count": 0, "blocked_substances": [], "results": {}}
+    efsa_summary: Dict[str, Any] = {"provider": "efsa_openfoodtox", "source": EfsaOpenFoodToxConnector.SOURCE_NAME, "screened_count": 0, "blocked_count": 0, "food_contact_compliant_count": 0, "blocked_substances": [], "results": {}}
+    cameo_summary: Dict[str, Any] = {"provider": "cameo_clp", "source": CameoClpReactivityConnector.SOURCE_NAME, "screened_count": 0, "incompatibilities_count": 0, "incompatibilities": [], "profiles": {}}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_nist = pool.submit(nist_conn.lookup_batch, candidate_chems[:10], 8)
+        f_echa = pool.submit(echa_conn.screen_substances, candidate_chems[:14], pubchem_map, full_problem_text)
+        f_efsa = pool.submit(efsa_conn.screen_substances, candidate_chems[:14], pubchem_map, full_problem_text)
+        f_cameo = pool.submit(cameo_conn.validate_formulation_compatibility, candidate_chems[:8], pubchem_map)
+        try:
+            nist_map, nist_audit = f_nist.result()
+            sources_audit.append(nist_audit)
+        except Exception as exc:
+            sources_audit.append({"provider": "nist_webbook", "source": NistWebbookConnector.SOURCE_NAME, "status": "error", "error": str(exc)[:180], "count": 0})
+        try:
+            echa_summary, echa_audit = f_echa.result()
+            sources_audit.append(echa_audit)
+        except Exception as exc:
+            sources_audit.append({"provider": "echa_reach", "source": EchaRegulatoryConnector.SOURCE_NAME, "status": "error", "error": str(exc)[:180], "count": 0})
+        try:
+            efsa_summary, efsa_audit = f_efsa.result()
+            sources_audit.append(efsa_audit)
+        except Exception as exc:
+            sources_audit.append({"provider": "efsa_openfoodtox", "source": EfsaOpenFoodToxConnector.SOURCE_NAME, "status": "error", "error": str(exc)[:180], "count": 0})
+        try:
+            cameo_summary, cameo_audit = f_cameo.result()
+            sources_audit.append(cameo_audit)
+        except Exception as exc:
+            sources_audit.append({"provider": "cameo_clp", "source": CameoClpReactivityConnector.SOURCE_NAME, "status": "error", "error": str(exc)[:180], "count": 0})
+
+    blocked_reg_union = sorted(
+        set((echa_summary.get("blocked_substances") or []) + (efsa_summary.get("blocked_substances") or []))
+    )
+    regulatory_screening: Dict[str, Any] = {
+        "active_filter_enabled": True,
+        "providers": ["echa_reach", "efsa_openfoodtox", "cameo_clp"],
+        "echa": echa_summary,
+        "efsa": efsa_summary,
+        "cameo_clp": cameo_summary,
+        "blocked_substances": blocked_reg_union,
+        "blocked_count": len(blocked_reg_union),
+        "incompatibilities_count": int(cameo_summary.get("incompatibilities_count") or 0),
+        "food_contact_compliant_count": int(efsa_summary.get("food_contact_compliant_count") or 0),
+    }
+    nist_thermochemistry: Dict[str, Any] = {
+        "provider": "nist_webbook",
+        "source": NistWebbookConnector.SOURCE_NAME,
+        "count": len(nist_map),
+        "compounds": nist_map,
+    }
 
     # 5. Se houver contradições físicas/regulatórias absolutas -> Bloquear imediatamente
     if contradictions:
@@ -2611,6 +2870,10 @@ def analyze_feasibility(
             val_hits=val_hits,
             sources_audit=sources_audit,
             synthesis_mode="epistemic_contradiction_gate",
+            regulatory_screening=regulatory_screening,
+            nist_thermochemistry=nist_thermochemistry,
+            raw_papers=raw_papers,
+            target_country=effective_country,
         )
         report = _sanitize_and_regenerate_report(
             report,
@@ -2626,7 +2889,7 @@ def analyze_feasibility(
         save_feasibility_report(lead_id, substrate, challenge, directive, report)
         return report
 
-    # 6. Construir, comparar e pontuar rotas concorrentes com base em co-ocorrência, GHS e métricas reais
+    # 6. Construir, comparar e pontuar rotas concorrentes com base em co-ocorrência, GHS, ECHA/EFSA, NIST e métricas reais
     candidates, rejected_hypotheses = _build_candidates(
         domain=domain,
         regime=regime,
@@ -2640,6 +2903,9 @@ def analyze_feasibility(
         pubchem_map=pubchem_map,
         problem_context=full_problem_text,
         quant_metrics=quant_metrics,
+        echa_screening=echa_summary,
+        efsa_screening=efsa_summary,
+        nist_thermochemistry=nist_map,
     )
 
     # Fallback técnico por CAE/consórcio se nenhuma rota emergiu mas há literatura válida e sem contradição física
@@ -2667,6 +2933,9 @@ def analyze_feasibility(
                 pubchem_map=pubchem_map,
                 problem_context=full_problem_text,
                 quant_metrics=quant_metrics,
+                echa_screening=echa_summary,
+                efsa_screening=efsa_summary,
+                nist_thermochemistry=nist_map,
             )
 
     # 7. Porta Lógica Estrita "NO_VIABLE_SOLUTION"
@@ -2707,6 +2976,10 @@ def analyze_feasibility(
             val_hits=val_hits,
             sources_audit=sources_audit,
             synthesis_mode="strict_feasibility_gate",
+            regulatory_screening=regulatory_screening,
+            nist_thermochemistry=nist_thermochemistry,
+            raw_papers=raw_papers,
+            target_country=effective_country,
         )
         report = _sanitize_and_regenerate_report(
             report,
@@ -2731,6 +3004,7 @@ def analyze_feasibility(
         verified_papers=verified_papers,
         quant_metrics=quant_metrics,
         regime=regime,
+        open_innovation_context=open_innovation_context,
     )
     if GEMINI_API_KEY:
         rdiag = get_router_diagnostics()
@@ -2761,6 +3035,10 @@ def analyze_feasibility(
             val_hits=val_hits,
             sources_audit=sources_audit,
             synthesis_mode=synthesis_mode,
+            regulatory_screening=regulatory_screening,
+            nist_thermochemistry=nist_thermochemistry,
+            raw_papers=raw_papers,
+            target_country=effective_country,
         )
         report = _sanitize_and_regenerate_report(
             report,
@@ -2850,6 +3128,13 @@ def analyze_feasibility(
         language="PT",
     )
 
+    oi_exec_prefix = (
+        f"DESAFIO PÚBLICO DE INOVAÇÃO ABERTA ATIVO ({open_innovation_context['title']} — "
+        f"{open_innovation_context['source_name']}): Formulação direcionada diretamente ao chamamento público da empresa. "
+        if open_innovation_context
+        else ""
+    )
+
     report = {
         "company": effective_company,
         "country": effective_country,
@@ -2858,6 +3143,7 @@ def analyze_feasibility(
         "directive": directive,
         "substrate": substrate,
         "challenge": challenge,
+        "open_innovation_context": open_innovation_context,
         "domain_detected": SUBSTRATE_PROFILES.get(domain, {}).get("label", "Domínio Industrial Geral"),
         "validation_regime": report_regime_payload,
         "sector_regime": sector_regime_payload,
@@ -2878,7 +3164,7 @@ def analyze_feasibility(
             llm_refinement.get("executive_summary")
             if llm_refinement and llm_refinement.get("executive_summary")
             else (
-                f"Foram identificadas {len(candidates)} combinações {route_kind_label} viáveis sustentadas por "
+                f"{oi_exec_prefix}Foram identificadas {len(candidates)} combinações {route_kind_label} viáveis sustentadas por "
                 f"{len(verified_papers)} artigos verificados ({crossref_verified_count} DOIs confirmados via Crossref) "
                 f"e {len(pubchem_map)} compostos validados no PubChem. Melhor rota: {top_prob}% de probabilidade "
                 f"(Custo unitário estimado: {(top_cost_eval.get('unit_cost') or {}).get('display_text') or 'Sob cotação'})."
@@ -2895,6 +3181,8 @@ def analyze_feasibility(
         "discovery_questions": discovery_questions,
         "patent_fto_assessment": patent_fto_assessment,
         "fto_legal_disclaimer": patent_fto_assessment["legal_disclaimer"],
+        "regulatory_screening": regulatory_screening,
+        "nist_thermochemistry": nist_thermochemistry,
     }
     report = _sanitize_and_regenerate_report(
         report,
@@ -2925,6 +3213,10 @@ def _build_no_solution_report(
     val_hits: Dict[str, List[Dict[str, Any]]],
     sources_audit: List[Dict[str, Any]],
     synthesis_mode: str,
+    regulatory_screening: Optional[Dict[str, Any]] = None,
+    nist_thermochemistry: Optional[Dict[str, Any]] = None,
+    raw_papers: Optional[List[Dict[str, Any]]] = None,
+    target_country: str = "PT",
 ) -> Dict[str, Any]:
     low = f"{substrate} {challenge}".lower()
     chem_desc_map = {k: pt_name for k, pt_name, _ in CHEMICAL_LEXICON}
@@ -2999,11 +3291,13 @@ def _build_no_solution_report(
         "mandatory_tests": regime.get("mandatory_tests", []),
     }
     report_regime_payload = {k: v for k, v in regime.items() if k != "process_rules"}
+    # Passar também open_innovation_context nos ramos NO_VIABLE_SOLUTION via _sanitize_and_regenerate_report
     report_out = {
         "company": company_name,
         "directive": directive,
         "substrate": substrate,
         "challenge": challenge,
+        "open_innovation_context": None,
         "domain_detected": SUBSTRATE_PROFILES.get(domain, {}).get("label", "Domínio Não Mapeado / Caso Limite"),
         "validation_regime": report_regime_payload,
         "sector_regime": sector_regime_payload,
@@ -3046,8 +3340,8 @@ def _build_no_solution_report(
             "Existe disponibilidade para financiar uma fase exploratória fundamental (TRL 1-2) antes de qualquer compromisso de formulação?",
         ],
         "patent_fto_assessment": build_patent_fto_assessment(
-            verified_papers,
-            target_country="PT",
+            raw_papers if raw_papers is not None else verified_papers,
+            target_country=target_country,
             target_company_name=company_name,
             substrate=substrate,
             challenge=challenge,
@@ -3055,6 +3349,18 @@ def _build_no_solution_report(
             language="PT",
         ),
         "fto_legal_disclaimer": get_fto_legal_disclaimer("PT"),
+        "regulatory_screening": regulatory_screening or {
+            "active_filter_enabled": True,
+            "providers": ["echa_reach", "efsa_openfoodtox"],
+            "blocked_substances": [],
+            "blocked_count": 0,
+        },
+        "nist_thermochemistry": nist_thermochemistry or {
+            "provider": "nist_webbook",
+            "source": NistWebbookConnector.SOURCE_NAME,
+            "count": 0,
+            "compounds": {},
+        },
     }
     report_out["validation_coherence"] = validate_synthesis_coherence(report_out, regime)
     return report_out

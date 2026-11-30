@@ -25,6 +25,7 @@ from scientific_engine.config import DB_PATH
 
 from .enrichment import get_lead_enrichment_details
 from .justification import build_lead_qualification_dossier
+from .pain_maturity import OPEN_INNOVATION_SIGNAL_TYPE, extract_open_innovation_challenge
 
 _ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
@@ -70,6 +71,8 @@ def _compute_cpq_metrics(lead: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _pillar_label(signal_type: str) -> str:
+    if signal_type == OPEN_INNOVATION_SIGNAL_TYPE:
+        return "0. Desafio de Inovação Aberta Ativo"
     if signal_type == "Imprensa PT":
         return "2. Comunicação Social / Notícias"
     if signal_type in ("Vaga Ativa", "EURAXESS I&D", "BEP Pública"):
@@ -300,6 +303,17 @@ def export_leads_xlsx_bytes(
         if not unit_cost_txt and top_uc:
             unit_cost_txt = f"{top_uc.get('range_label', '')} {top_uc.get('unit', '')}".strip()
 
+        lead_sigs = signals_by_lead.get(lid, [])
+        oi_challenge = lead.get("open_innovation_challenge")
+        if not isinstance(oi_challenge, dict):
+            oi_challenge = extract_open_innovation_challenge(lead_sigs)
+        is_oi = bool(lead.get("is_open_innovation")) or (oi_challenge is not None)
+        oi_challenge_txt = ""
+        if oi_challenge:
+            ch_title = str(oi_challenge.get("title") or "").strip()
+            ch_url = str(oi_challenge.get("source_url") or "").strip()
+            oi_challenge_txt = f"{ch_title} ({ch_url})" if (ch_title and ch_url) else (ch_title or ch_url)
+
         master_rows.append([
             lid,
             cname,
@@ -314,6 +328,8 @@ def export_leads_xlsx_bytes(
             lead.get("status") or "",
             lead.get("lead_score") or 0,
             lead.get("tipo_dor_lead") or dossier.get("tipo_dor_lead") or "Pressão Regulatória",
+            "Sim" if is_oi else "Não",
+            oi_challenge_txt,
             lead.get("signal_origin") or "",
             lead.get("problem_category") or dossier.get("problem_category") or "",
             lead.get("problem_summary") or dossier.get("problem_summary") or "",
@@ -526,6 +542,7 @@ def export_leads_xlsx_bytes(
     master_headers = [
         "ID", "Empresa", "NIF", "CAE", "Descrição CAE", "Setor", "Cidade", "País",
         "Website", "Dimensão", "Estado", "Score Lead", "Tipo Dor Lead",
+        "Inovação Aberta", "Desafio Inovação Aberta",
         "Origem do Sinal", "Categoria do Problema", "Problema / Necessidade Comprovada",
         "Narrativa Principal (Abrir Ciclo)", "Pilares Ativos",
         "1. Contexto Legal (Diretiva)", "Prazo Legal", "Urgência", "Gatilho Regulatório",
@@ -549,24 +566,41 @@ def export_leads_xlsx_bytes(
         "Preço Total Proposta s/ IVA (€)", "Crédito Fiscal SIFIDE II (€)", "Custo Líquido Real Cliente (€)",
         "Proposta CPQ Gerada", "URL Ficheiro Proposta", "Criada em", "Atualizada em",
     ]
-    master_widths = {
-        1: 8, 2: 28, 3: 14, 4: 10, 5: 32, 6: 22, 7: 16, 8: 8, 9: 28, 10: 18, 11: 18, 12: 11,
-        13: 24, 14: 28, 15: 48, 16: 48, 17: 26,
-        18: 14, 19: 14, 20: 12, 21: 38, 22: 40, 23: 32, 24: 44, 25: 12,
-        26: 12, 27: 42, 28: 12, 29: 42, 30: 12, 31: 12, 32: 46,
-        33: 26, 34: 28, 35: 28, 36: 18, 37: 34, 38: 22, 39: 11, 40: 20, 41: 24, 42: 18, 43: 32, 44: 12, 45: 46,
-        46: 20, 47: 16, 48: 24, 49: 24, 50: 22, 51: 14, 52: 22, 53: 24, 54: 34, 55: 50,
-        56: 12, 57: 48, 58: 44, 59: 44, 60: 36, 61: 42, 62: 34, 63: 44,
-        64: 16, 65: 28, 66: 42, 67: 42,
-        68: 18, 69: 14, 70: 14, 71: 16, 72: 12, 73: 14, 74: 18, 75: 18, 76: 18, 77: 14, 78: 32, 79: 22, 80: 22,
+    master_widths = {idx + 1: 24 for idx in range(len(master_headers))}
+    for h_name, w_val in {
+        "ID": 8, "Empresa": 28, "NIF": 14, "CAE": 10, "Descrição CAE": 32, "Setor": 22,
+        "Cidade": 16, "País": 8, "Website": 28, "Dimensão": 18, "Estado": 18, "Score Lead": 11,
+        "Tipo Dor Lead": 24, "Inovação Aberta": 16, "Desafio Inovação Aberta": 48,
+        "Origem do Sinal": 28, "Problema / Necessidade Comprovada": 48, "Narrativa Principal (Abrir Ciclo)": 48,
+        "Resumo Executivo Científico": 50, "Formulações / Rotas Propostas": 48,
+        "Orçamento Estimado (€)": 18, "Preço Total Proposta s/ IVA (€)": 18,
+        "Crédito Fiscal SIFIDE II (€)": 18, "Custo Líquido Real Cliente (€)": 18,
+    }.items():
+        if h_name in master_headers:
+            master_widths[master_headers.index(h_name) + 1] = w_val
+    currency_cols = {
+        master_headers.index(h) + 1
+        for h in (
+            "Orçamento Estimado (€)",
+            "Passo 3: Consumíveis (€)",
+            "Preço Total Proposta s/ IVA (€)",
+            "Crédito Fiscal SIFIDE II (€)",
+            "Custo Líquido Real Cliente (€)",
+        )
+        if h in master_headers
+    }
+    percent_cols = {
+        master_headers.index(h) + 1
+        for h in ("Score Lead", "Passo 1: Possibilidade de Solução (%)", "Passo 3: Desconto (%)")
+        if h in master_headers
     }
     _style_sheet(
         ws_master,
         master_headers,
         master_rows,
         master_widths,
-        currency_cols={68, 71, 74, 75, 76},
-        percent_cols={12, 47, 72},
+        currency_cols=currency_cols,
+        percent_cols=percent_cols,
     )
 
     # Aba 2: Sinais & Pilares

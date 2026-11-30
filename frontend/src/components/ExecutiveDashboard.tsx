@@ -289,7 +289,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
             <option value="">Todos os Países</option>
             {(data?.available_countries && data.available_countries.length > 0
               ? data.available_countries
-              : ['PT', 'ES']
+              : ['PT', 'ES', 'CH']
             ).map((code) => {
               const rule = TAX_INCENTIVE_RULES[code];
               const label = rule ? `${rule.countryName} (${code})` : code;
@@ -564,22 +564,38 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
               <div style={{ backgroundColor: '#031B4E', padding: '1.15rem', borderRadius: '2px', border: '1px solid #031B4E', borderTop: '3px solid #3368C6' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                   <span className="s351-eyebrow" style={{ fontSize: '0.68rem', color: '#C5CDE0' }}>
-                    Crédito Fiscal Estimado
+                    {country === 'CH' ? 'Crédito Fiscal Estimado (CH)' : 'Crédito Fiscal Estimado'}
                   </span>
                   <FileCheck size={16} color="#5A84D6" />
                 </div>
-                <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#FFFFFF', marginTop: '0.35rem', fontFamily: "'Ubuntu', sans-serif" }}>
-                  {formatEur(pipeline?.estimated_tax_credit ?? pipeline?.potential_sifide_credit)}
-                </div>
-                <div style={{ fontSize: '0.71rem', color: '#93B4F5', fontWeight: 600, marginTop: '0.25rem', lineHeight: 1.3 }}>
-                  {pipeline?.tax_credit_regime_label ||
-                    (country ? getTaxIncentiveRule(country).label : GLOBAL_TAX_INCENTIVE_LABEL)}
-                </div>
-                <div style={{ fontSize: '0.68rem', color: '#C5CDE0', marginTop: '0.15rem' }}>
-                  {country
-                    ? `Benefício fiscal potencial para clientes ${country}`
-                    : 'Benefício fiscal potencial para clientes Globais'}
-                </div>
+                {country === 'CH' ? (
+                  <>
+                    <div style={{ fontSize: '1.18rem', fontWeight: 700, color: '#FFFFFF', marginTop: '0.4rem', fontFamily: "'Ubuntu', sans-serif", lineHeight: 1.2 }}>
+                      Bilateral CH · 0% STAF
+                    </div>
+                    <div style={{ fontSize: '0.71rem', color: '#93B4F5', fontWeight: 600, marginTop: '0.3rem', lineHeight: 1.3 }}>
+                      {pipeline?.tax_credit_regime_label || getTaxIncentiveRule('CH').label}
+                    </div>
+                    <div style={{ fontSize: '0.68rem', color: '#C5CDE0', marginTop: '0.18rem' }}>
+                      Eficiência de custo lab PT vs. CH · Exportação UE (PPWR/REACH/ESPR)
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#FFFFFF', marginTop: '0.35rem', fontFamily: "'Ubuntu', sans-serif" }}>
+                      {formatEur(pipeline?.estimated_tax_credit ?? pipeline?.potential_sifide_credit)}
+                    </div>
+                    <div style={{ fontSize: '0.71rem', color: '#93B4F5', fontWeight: 600, marginTop: '0.25rem', lineHeight: 1.3 }}>
+                      {pipeline?.tax_credit_regime_label ||
+                        (country ? getTaxIncentiveRule(country).label : GLOBAL_TAX_INCENTIVE_LABEL)}
+                    </div>
+                    <div style={{ fontSize: '0.68rem', color: '#C5CDE0', marginTop: '0.15rem' }}>
+                      {country
+                        ? `Benefício fiscal potencial para clientes ${country}`
+                        : 'Benefício fiscal potencial para clientes Globais'}
+                    </div>
+                  </>
+                )}
               </div>
             </div>
 

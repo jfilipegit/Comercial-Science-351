@@ -66,8 +66,8 @@ export const TAX_INCENTIVE_RULES: Record<string, TaxIncentiveRule> = {
   CH: {
     country: 'CH',
     countryName: 'Suíça',
-    label: 'Dedução I&D Cantonal — STAF/RFFA (15%)',
-    rate: 0.15,
+    label: 'Enquadramento Bilateral CH (Innosuisse + ANI / Eurostars · Sem dedução Art. 25a STAF em I&D executado em PT)',
+    rate: 0.0,
     hasLocalAccreditation: false,
   },
   SG: {

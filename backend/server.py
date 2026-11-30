@@ -31,6 +31,7 @@ from analytics import (
 from country_rules import (
     calculate_retainer_cpq,
     get_big_mac_multiplier,
+    get_eprivacy_channel_rules,
     get_fiscal_framework,
     get_legal_compliance,
     normalize_country,
@@ -44,10 +45,11 @@ from ideas_and_manual import (
     rewrite_lead_challenge_and_rerun_rag,
     save_manual_scientist_solution,
 )
-from db_core import get_database_runtime_status, get_db_connection
+from db_core import ensure_open_innovation_schema, get_database_runtime_status, get_db_connection
 from scientific_engine import analyze_feasibility
 from scientific_engine.cache import init_scientific_tables
 from scientific_engine.config import DB_PATH
+from lead_discovery.pain_maturity import OPEN_INNOVATION_SIGNAL_TYPE, extract_open_innovation_challenge
 from lead_discovery import (
     DEFAULT_SEED_CSV,
     build_lead_qualification_dossier,
@@ -402,6 +404,7 @@ def init_db():
         retainer_credits INTEGER DEFAULT 160,
         big_mac_multiplier REAL DEFAULT 1.0,
         first_contact_no_price INTEGER DEFAULT 1,
+        is_open_innovation INTEGER DEFAULT 0,
         proposal_generated INTEGER DEFAULT 0,
         proposal_pdf_url TEXT,
         
@@ -414,17 +417,22 @@ def init_db():
         ("retainer_credits", "INTEGER DEFAULT 160"),
         ("big_mac_multiplier", "REAL DEFAULT 1.0"),
         ("first_contact_no_price", "INTEGER DEFAULT 1"),
+        ("is_open_innovation", "INTEGER DEFAULT 0"),
     ):
         try:
             cursor.execute(f"ALTER TABLE leads ADD COLUMN {col_def[0]} {col_def[1]}")
         except Exception:
             pass
+    ensure_open_innovation_schema(conn)
     try:
         cursor.execute(
             "UPDATE leads SET country = 'PT' WHERE country IS NULL OR TRIM(country) = '' OR LOWER(TRIM(country)) IN ('portugal', 'pt')"
         )
         cursor.execute(
             "UPDATE leads SET country = 'ES' WHERE LOWER(TRIM(country)) IN ('es', 'esp', 'espanha', 'españa', 'spain')"
+        )
+        cursor.execute(
+            "UPDATE leads SET country = 'CH' WHERE LOWER(TRIM(country)) IN ('ch', 'che', 'suíça', 'suica', 'switzerland', 'schweiz', 'suisse', 'svizzera')"
         )
     except Exception:
         pass
@@ -497,7 +505,7 @@ def _attach_feasibility_summary(rows):
     by_lead = {r["lead_id"]: dict(r) for r in c.fetchall()}
 
     c.execute(
-        "SELECT lead_id, signal_type, source_name, title FROM lead_signals ORDER BY id DESC"
+        "SELECT lead_id, signal_type, source_name, title, excerpt, source_url FROM lead_signals ORDER BY id DESC"
     )
     sigs_by_lead = {}
     for sr in c.fetchall():
@@ -538,14 +546,21 @@ def _attach_feasibility_summary(rows):
             except Exception:
                 pass
 
-        # Resumo dos 4 pilares de origem (Contexto Legal, Notícias, Emprego, ESG/I&D) e problema comprovado
+        # Resumo dos 4 pilares de origem (Inovação Aberta, Contexto Legal, Notícias, Emprego, ESG/I&D) e problema comprovado
         lead_sigs = sigs_by_lead.get(row["id"], [])
+        oi_challenge = extract_open_innovation_challenge(lead_sigs)
+        is_oi = bool(row.get("is_open_innovation")) or (oi_challenge is not None)
+        row["is_open_innovation"] = is_oi
+        row["open_innovation_challenge"] = oi_challenge
+
         pillars = []
         job_sig = next((s for s in lead_sigs if s["signal_type"] in ("Vaga Ativa", "EURAXESS I&D", "BEP Pública")), None)
         news_sig = next((s for s in lead_sigs if s["signal_type"] == "Imprensa PT"), None)
         esg_sig = next((s for s in lead_sigs if s["signal_type"] in ("Relatório ESG / Sustentabilidade", "Relatório de Gestão")), None)
         rd_sig = next((s for s in lead_sigs if s["signal_type"] in ("CORDIS I&D", "OpenAlex Indústria PT")), None)
 
+        if is_oi:
+            pillars.append("Inovação Aberta")
         if esg_sig:
             pillars.append("ESG")
         if news_sig:
@@ -557,7 +572,9 @@ def _attach_feasibility_summary(rows):
         pillars.append("Contexto Legal")
 
         prob_summary = (row.get("problem_summary") or "").strip()
-        if prob_summary:
+        if oi_challenge and oi_challenge.get("title") and not prob_summary:
+            row["qualification_summary"] = f"Inovação Aberta: {oi_challenge['title'][:75]}"
+        elif prob_summary:
             row["qualification_summary"] = prob_summary[:105]
         elif esg_sig:
             row["qualification_summary"] = f"ESG/Gestão: {esg_sig['title'][:75]}"
@@ -575,13 +592,15 @@ def _attach_feasibility_summary(rows):
         row["pais"] = norm_c
         row["fiscal_framework"] = get_fiscal_framework(norm_c)
         row["legal_compliance"] = get_legal_compliance(norm_c, contact_email=row.get("contact_email") or "")
+        row["eprivacy_channel_rules"] = get_eprivacy_channel_rules(norm_c)
         if row.get("first_contact_no_price") is None:
             row["first_contact_no_price"] = 1
         if not row.get("retainer_months"):
             row["retainer_months"] = 3
         if not row.get("retainer_credits"):
             row["retainer_credits"] = 160
-        if not row.get("big_mac_multiplier"):
+        raw_bmac = row.get("big_mac_multiplier")
+        if not raw_bmac or (norm_c != "PT" and not row.get("proposal_generated") and abs(float(raw_bmac) - 1.0) < 1e-6):
             row["big_mac_multiplier"] = get_big_mac_multiplier(norm_c)
     return rows
 
@@ -789,6 +808,7 @@ class ScienceHandler(BaseHTTPRequestHandler):
 
     def _query_filtered_leads(self, query):
         conn = get_db_connection(DB_PATH)
+        ensure_open_innovation_schema(conn)
         c = conn.cursor()
 
         sql = "SELECT * FROM leads WHERE 1=1"
@@ -821,9 +841,14 @@ class ScienceHandler(BaseHTTPRequestHandler):
         if country_param:
             c_norm = normalize_country(country_param)
             if c_norm == "PT":
-                sql += " AND (country IS NULL OR TRIM(country) = '' OR UPPER(TRIM(country)) IN ('PT', 'PORTUGAL'))"
-            else:
+                sql += " AND (country IS NULL OR TRIM(country) = '' OR UPPER(TRIM(country)) IN ('PT', 'PRT', 'PORTUGAL'))"
+            elif c_norm == "ES":
                 sql += " AND UPPER(TRIM(COALESCE(country, ''))) IN ('ES', 'ESP', 'ESPANHA', 'ESPAÑA', 'SPAIN')"
+            elif c_norm == "CH":
+                sql += " AND UPPER(TRIM(COALESCE(country, ''))) IN ('CH', 'CHE', 'SUÍÇA', 'SUICA', 'SWITZERLAND', 'SCHWEIZ', 'SUISSE', 'SVIZZERA')"
+            else:
+                sql += " AND UPPER(TRIM(COALESCE(country, ''))) = ?"
+                params.append(c_norm)
 
         if "signal_origin" in query and query["signal_origin"][0]:
             origin_val = query["signal_origin"][0].strip()
@@ -865,6 +890,17 @@ class ScienceHandler(BaseHTTPRequestHandler):
             )"""
             params.append("%por enriquecer%")
 
+        if "open_innovation" in query and str(query["open_innovation"][0]).strip().lower() in ("1", "true", "yes"):
+            sql += """ AND (
+                COALESCE(is_open_innovation, 0) = 1
+                OR EXISTS (
+                    SELECT 1 FROM lead_signals ls
+                    WHERE ls.lead_id = leads.id
+                      AND ls.signal_type = ?
+                )
+            )"""
+            params.append(OPEN_INNOVATION_SIGNAL_TYPE)
+
         if "date_from" in query and query["date_from"][0]:
             sql += " AND SUBSTR(COALESCE(created_at, ''), 1, 10) >= ?"
             params.append(query["date_from"][0].strip()[:10])
@@ -878,7 +914,7 @@ class ScienceHandler(BaseHTTPRequestHandler):
             sql += " AND (LOWER(COALESCE(company_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(substrate_material, '')) LIKE LOWER(?) OR LOWER(COALESCE(technical_challenge, '')) LIKE LOWER(?) OR LOWER(COALESCE(contact_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(cae_description, '')) LIKE LOWER(?))"
             params.extend([term, term, term, term, term])
 
-        sql += " ORDER BY lead_score DESC"
+        sql += " ORDER BY COALESCE(is_open_innovation, 0) DESC, lead_score DESC"
         c.execute(sql, params)
         rows = [dict(r) for r in c.fetchall()]
         conn.close()
@@ -997,15 +1033,18 @@ class ScienceHandler(BaseHTTPRequestHandler):
 
         if path == "/api/leads/stats":
             conn = get_db_connection(DB_PATH)
+            ensure_open_innovation_schema(conn)
             c = conn.cursor()
             country_param = (query.get("country", [""])[0] or query.get("pais", [""])[0] or "").strip()
             c_where = ""
             if country_param:
                 c_norm = normalize_country(country_param)
                 if c_norm == "PT":
-                    c_where = " WHERE (country IS NULL OR TRIM(country) = '' OR UPPER(TRIM(country)) IN ('PT', 'PORTUGAL'))"
-                else:
+                    c_where = " WHERE (country IS NULL OR TRIM(country) = '' OR UPPER(TRIM(country)) IN ('PT', 'PRT', 'PORTUGAL'))"
+                elif c_norm == "ES":
                     c_where = " WHERE UPPER(TRIM(COALESCE(country, ''))) IN ('ES', 'ESP', 'ESPANHA', 'ESPAÑA', 'SPAIN')"
+                elif c_norm == "CH":
+                    c_where = " WHERE UPPER(TRIM(COALESCE(country, ''))) IN ('CH', 'CHE', 'SUÍÇA', 'SUICA', 'SWITZERLAND', 'SCHWEIZ', 'SUISSE', 'SVIZZERA')"
 
             c.execute(f"SELECT COUNT(*) FROM leads{c_where}")
             total = c.fetchone()[0]
@@ -1033,7 +1072,7 @@ class ScienceHandler(BaseHTTPRequestHandler):
                 pass
 
             c.execute("SELECT country, count(*) FROM leads GROUP BY country")
-            by_country = {"PT": 0, "ES": 0}
+            by_country = {"PT": 0, "ES": 0, "CH": 0}
             for r in c.fetchall():
                 nc = normalize_country(r[0])
                 by_country[nc] = by_country.get(nc, 0) + int(r[1] or 0)
@@ -1046,6 +1085,24 @@ class ScienceHandler(BaseHTTPRequestHandler):
 
             c.execute(f"SELECT COUNT(*) FROM leads{c_where + (' AND' if c_where else ' WHERE')} proposal_generated = 1")
             proposals_ready = c.fetchone()[0]
+
+            open_innovation_count = 0
+            try:
+                c.execute(
+                    f"""
+                    SELECT COUNT(*) FROM leads{c_where + (' AND' if c_where else ' WHERE')} (
+                        COALESCE(is_open_innovation, 0) = 1
+                        OR EXISTS (
+                            SELECT 1 FROM lead_signals ls
+                            WHERE ls.lead_id = leads.id AND ls.signal_type = ?
+                        )
+                    )
+                    """,
+                    (OPEN_INNOVATION_SIGNAL_TYPE,),
+                )
+                open_innovation_count = int(c.fetchone()[0] or 0)
+            except Exception:
+                pass
 
             by_signal_source = get_signal_source_counts(conn, c)
 
@@ -1100,7 +1157,8 @@ class ScienceHandler(BaseHTTPRequestHandler):
                 "ideas_count": ideas_count,
                 "total_pipeline_value": total_value,
                 "approved_by_scientists": approved_by_scientists,
-                "proposals_ready": proposals_ready
+                "proposals_ready": proposals_ready,
+                "open_innovation_count": open_innovation_count,
             })
 
         if path == "/api/ideas":
@@ -1511,18 +1569,31 @@ class ScienceHandler(BaseHTTPRequestHandler):
             technician_hours = float(data["technician_hours"]) if data.get("technician_hours") is not None else default_tech
             consumables = float(data["consumables_cost"]) if data.get("consumables_cost") is not None else default_cons
 
+            ensure_open_innovation_schema(conn)
             lead_row = c.execute(
-                "SELECT company_name, country, contact_email, sector, primary_directive, substrate_material, technical_challenge, retainer_months, big_mac_multiplier, first_contact_no_price, tipo_dor_lead FROM leads WHERE id = ?",
+                "SELECT company_name, country, contact_email, sector, primary_directive, substrate_material, technical_challenge, retainer_months, big_mac_multiplier, first_contact_no_price, proposal_generated, tipo_dor_lead, is_open_innovation FROM leads WHERE id = ?",
                 (lead_id,),
             ).fetchone()
             lead_info = dict(lead_row) if lead_row else {}
+            sig_rows = c.execute(
+                "SELECT signal_type, source_name, title, excerpt, source_url FROM lead_signals WHERE lead_id = ? ORDER BY id DESC",
+                (lead_id,),
+            ).fetchall()
+            oi_challenge = extract_open_innovation_challenge([dict(s) for s in sig_rows])
+            is_oi_lead = bool(lead_info.get("is_open_innovation")) or (oi_challenge is not None)
             lead_country = normalize_country(data.get("country") or lead_info.get("country"))
             proposal_lang = normalize_proposal_language(
                 data.get("proposal_language") or data.get("language"),
                 lead_country,
             )
             duration_months = int(data.get("duration_months") or data.get("retainer_months") or lead_info.get("retainer_months") or 3)
-            raw_bmac = data.get("big_mac_multiplier") if data.get("big_mac_multiplier") is not None else lead_info.get("big_mac_multiplier")
+            if data.get("big_mac_multiplier") is not None:
+                raw_bmac = data.get("big_mac_multiplier")
+            elif lead_info.get("proposal_generated") and lead_info.get("big_mac_multiplier") is not None:
+                raw_bmac = lead_info.get("big_mac_multiplier")
+            else:
+                db_bmac = lead_info.get("big_mac_multiplier")
+                raw_bmac = None if (lead_country != "PT" and (db_bmac is None or abs(float(db_bmac) - 1.0) < 1e-6)) else db_bmac
             if "first_contact_no_price" in data and data.get("first_contact_no_price") is not None:
                 first_contact_no_price = bool(data.get("first_contact_no_price"))
             else:
@@ -1556,6 +1627,8 @@ class ScienceHandler(BaseHTTPRequestHandler):
                 report_data=rep_data,
                 retainer_res=retainer_res,
                 use_llm_translation=bool(data.get("use_llm_translation", True)),
+                is_open_innovation=is_oi_lead,
+                open_innovation_challenge=oi_challenge,
             )
 
             total_proposal_price = retainer_res["total_proposal_price"]
@@ -1614,10 +1687,14 @@ class ScienceHandler(BaseHTTPRequestHandler):
                 "base_monthly_eur_pt": retainer_res["base_monthly_eur_pt"],
                 "big_mac_multiplier": retainer_res["big_mac_multiplier"],
                 "monthly_retainer_eur": retainer_res["monthly_retainer_eur"],
+                "eur_to_chf_rate": retainer_res.get("eur_to_chf_rate"),
+                "monthly_retainer_chf": retainer_res.get("monthly_retainer_chf"),
+                "total_proposal_price_chf": retainer_res.get("total_proposal_price_chf"),
                 "first_contact_no_price": retainer_res["first_contact_no_price"],
                 "price_visible_to_client": retainer_res["price_visible_to_client"],
                 "fiscal_framework": retainer_res["fiscal_framework"],
                 "legal_compliance": retainer_res["legal_compliance"],
+                "eprivacy_channel_rules": retainer_res.get("eprivacy_channel_rules"),
                 "client_export_summary": multilingual_proposal["proposal_document_text"],
                 "multilingual_proposal": multilingual_proposal,
                 "selected_tracks": normalized_sel,
@@ -1804,6 +1881,7 @@ class ScienceHandler(BaseHTTPRequestHandler):
                 data = json.loads(body)
 
                 conn = get_db_connection(DB_PATH)
+                ensure_open_innovation_schema(conn)
                 c = conn.cursor()
 
                 fields = []
@@ -1812,11 +1890,17 @@ class ScienceHandler(BaseHTTPRequestHandler):
                     "status", "lead_score", "notes", "contact_name", "contact_role", 
                     "contact_email", "contact_phone", "urgency_level", "estimated_budget",
                     "scientist_approved", "scientist_name", "scientist_notes",
-                    "country", "retainer_months", "big_mac_multiplier", "first_contact_no_price"
+                    "country", "retainer_months", "big_mac_multiplier", "first_contact_no_price",
+                    "is_open_innovation"
                 ]
                 for f in allowed_fields:
                     if f in data:
-                        val = normalize_country(data[f]) if f == "country" else data[f]
+                        if f == "country":
+                            val = normalize_country(data[f])
+                        elif f == "is_open_innovation":
+                            val = 1 if data[f] else 0
+                        else:
+                            val = data[f]
                         fields.append(f"{f} = ?")
                         values.append(val)
 

@@ -74,6 +74,28 @@ export const LeadDetailModal: React.FC<Props> = ({ lead, onClose, onUpdateStatus
     setIsScientificallyApproved(lead.scientist_approved === 1);
   }, [lead.id, lead.scientist_approved]);
 
+  const getDefaultBigMacForCountry = (countryCode?: string): number => {
+    const c = (countryCode || 'PT').trim().toUpperCase();
+    if (c === 'ES' || c === 'ESP' || c === 'ESPANHA' || c === 'ESPAÑA' || c === 'SPAIN') return 1.12;
+    if (c === 'CH' || c === 'CHE' || c === 'SUÍÇA' || c === 'SUICA' || c === 'SWITZERLAND') return 1.55;
+    return 1.0;
+  };
+
+  const getDefaultLanguageForCountry = (countryCode?: string): 'PT' | 'ES' | 'EN' => {
+    const c = (countryCode || 'PT').trim().toUpperCase();
+    if (c === 'ES' || c === 'ESP' || c === 'ESPANHA' || c === 'ESPAÑA' || c === 'SPAIN') return 'ES';
+    if (c === 'PT' || c === 'PRT' || c === 'PORTUGAL' || c === '') return 'PT';
+    return 'EN';
+  };
+
+  const formatCountryDisplayName = (countryCode?: string): string => {
+    const c = (countryCode || 'PT').trim().toUpperCase();
+    if (c === 'ES' || c === 'ESP' || c === 'ESPANHA' || c === 'ESPAÑA' || c === 'SPAIN') return 'Espanha';
+    if (c === 'CH' || c === 'CHE' || c === 'SUÍÇA' || c === 'SUICA' || c === 'SWITZERLAND') return 'Suíça';
+    if (c === 'PT' || c === 'PRT' || c === 'PORTUGAL' || c === '') return 'Portugal';
+    return countryCode || 'Portugal';
+  };
+
   // Estados de CPQ e Proposta
   const [selectedTracks, setSelectedTracks] = useState<ProjectTrackSelection>('ALL');
   const [benchHours, setBenchHours] = useState(lead.bench_hours || 100);
@@ -81,18 +103,23 @@ export const LeadDetailModal: React.FC<Props> = ({ lead, onClose, onUpdateStatus
   const [consumables, setConsumables] = useState(lead.consumables_cost || 5200);
   const [discount, setDiscount] = useState(lead.proposal_discount || 0);
   const [durationMonths, setDurationMonths] = useState<3 | 6>((lead.retainer_months === 6 ? 6 : 3));
-  const [bigMacMultiplier, setBigMacMultiplier] = useState<number>(
-    lead.big_mac_multiplier ?? ((lead.country || '').toUpperCase() === 'ES' ? 1.12 : 1.0)
-  );
+  const [bigMacMultiplier, setBigMacMultiplier] = useState<number>(() => {
+    const normC = (lead.country || 'PT').trim().toUpperCase();
+    const def = getDefaultBigMacForCountry(normC);
+    if (
+      lead.big_mac_multiplier != null &&
+      !(normC === 'CH' && lead.proposal_generated !== 1 && Math.abs(lead.big_mac_multiplier - 1.0) < 0.001)
+    ) {
+      return lead.big_mac_multiplier;
+    }
+    return def;
+  });
   const [firstContactNoPrice, setFirstContactNoPrice] = useState<boolean>(
     lead.first_contact_no_price !== undefined ? Boolean(lead.first_contact_no_price) : true
   );
-  const [proposalLanguage, setProposalLanguage] = useState<'PT' | 'ES' | 'EN'>(() => {
-    const c = (lead.country || 'PT').trim().toUpperCase();
-    if (c === 'ES' || c === 'ESPANHA' || c === 'SPAIN') return 'ES';
-    if (c === 'PT' || c === 'PORTUGAL' || c === '') return 'PT';
-    return 'EN';
-  });
+  const [proposalLanguage, setProposalLanguage] = useState<'PT' | 'ES' | 'EN'>(() =>
+    getDefaultLanguageForCountry(lead.country)
+  );
   const [generatingProposal, setGeneratingProposal] = useState(false);
   const [manualTitle, setManualTitle] = useState('');
   const [manualRationale, setManualRationale] = useState('');
@@ -432,19 +459,37 @@ export const LeadDetailModal: React.FC<Props> = ({ lead, onClose, onUpdateStatus
                 const isWarm = painType === 'I&D Ativo / Histórico';
                 const badgeBg = isHot ? '#DC2626' : isWarm ? '#D97706' : '#475569';
                 const badgeText = isHot ? 'Dor Explícita • Quente' : isWarm ? 'I&D Ativo • Morna' : 'Pressão Regulatória • Fria';
+                const hasOiSig = signals.some((s) => s.signal_type === 'Desafio de Inovação Aberta Ativo');
+                const isOi = Boolean(lead.is_open_innovation || lead.open_innovation_challenge || hasOiSig);
                 return (
-                  <span style={{
-                    backgroundColor: badgeBg,
-                    color: '#FFFFFF',
-                    fontSize: '0.7rem',
-                    fontWeight: 700,
-                    padding: '0.18rem 0.55rem',
-                    borderRadius: '2px',
-                    textTransform: 'uppercase',
-                    letterSpacing: '0.04em'
-                  }}>
-                    {badgeText} ({lead.lead_score} pts)
-                  </span>
+                  <>
+                    <span style={{
+                      backgroundColor: badgeBg,
+                      color: '#FFFFFF',
+                      fontSize: '0.7rem',
+                      fontWeight: 700,
+                      padding: '0.18rem 0.55rem',
+                      borderRadius: '2px',
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.04em'
+                    }}>
+                      {badgeText} ({lead.lead_score} pts)
+                    </span>
+                    {isOi && (
+                      <span style={{
+                        backgroundColor: '#7C3AED',
+                        color: '#FFFFFF',
+                        fontSize: '0.7rem',
+                        fontWeight: 800,
+                        padding: '0.18rem 0.6rem',
+                        borderRadius: '2px',
+                        letterSpacing: '0.03em',
+                        border: '1px solid #C4B5FD',
+                      }}>
+                        🚀 Inovação Aberta
+                      </span>
+                    )}
+                  </>
                 );
               })()}
               {isScientificallyApproved && (
@@ -480,7 +525,7 @@ export const LeadDetailModal: React.FC<Props> = ({ lead, onClose, onUpdateStatus
             </div>
             <h2 style={{ fontSize: '1.42rem', fontWeight: 700, color: '#FFFFFF', margin: 0 }}>{lead.company_name}</h2>
             <p style={{ fontSize: '0.82rem', color: '#C5CDE0', marginTop: '0.3rem', marginBottom: 0 }}>
-              NIF/CIF: <strong style={{ color: '#FFFFFF' }}>{lead.nif || 'Por validar'}</strong> • CAE {lead.cae}: {lead.cae_description} • {lead.city}, {(lead.country || 'PT').toUpperCase() === 'ES' ? 'Espanha' : (lead.country || 'Portugal')}
+              NIF/CIF/UID: <strong style={{ color: '#FFFFFF' }}>{lead.nif || 'Por validar'}</strong> • CAE/NOGA {lead.cae}: {lead.cae_description} • {lead.city}, {formatCountryDisplayName(lead.country)}
             </p>
             {(() => {
               const headerEcoBadges = Array.from(
@@ -567,6 +612,109 @@ export const LeadDetailModal: React.FC<Props> = ({ lead, onClose, onUpdateStatus
 
         {/* Content Body */}
         <div style={{ padding: '2rem', display: 'flex', flexDirection: 'column', gap: '1.75rem', overflowY: 'auto', flex: 1, minHeight: 0 }}>
+
+          {/* Cartão Destacado: Desafio de Inovação Aberta Ativo */}
+          {(() => {
+            const oiSig = signals.find((s) => s.signal_type === 'Desafio de Inovação Aberta Ativo');
+            const oiChallenge = lead.open_innovation_challenge || (oiSig ? {
+              title: oiSig.title,
+              source_name: oiSig.source_name,
+              source_url: oiSig.source_url,
+              excerpt: oiSig.excerpt,
+            } : null);
+            const isOi = Boolean(lead.is_open_innovation || oiChallenge);
+            if (!isOi) return null;
+            return (
+              <div style={{
+                background: 'linear-gradient(135deg, #F5F3FF 0%, #EEF2FF 100%)',
+                border: '2px solid #8B5CF6',
+                borderLeft: '6px solid #6D28D9',
+                borderRadius: '10px',
+                padding: '1.15rem 1.35rem',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.55rem',
+                boxShadow: '0 4px 12px rgba(109, 40, 217, 0.12)',
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    <span style={{
+                      backgroundColor: '#6D28D9',
+                      color: '#FFFFFF',
+                      fontSize: '0.72rem',
+                      fontWeight: 800,
+                      padding: '0.2rem 0.6rem',
+                      borderRadius: '4px',
+                      letterSpacing: '0.03em',
+                    }}>
+                      🚀 Desafio de Inovação Aberta Ativo
+                    </span>
+                    <span style={{
+                      backgroundColor: '#DCFCE7',
+                      color: '#166534',
+                      border: '1px solid #86EFAC',
+                      fontSize: '0.68rem',
+                      fontWeight: 700,
+                      padding: '0.16rem 0.5rem',
+                      borderRadius: '4px',
+                    }}>
+                      Resposta Direta B2B Desbloqueada (+20 pts)
+                    </span>
+                  </div>
+                  {oiChallenge?.source_url && (
+                    <a
+                      href={oiChallenge.source_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{
+                        backgroundColor: '#6D28D9',
+                        color: '#FFFFFF',
+                        fontSize: '0.75rem',
+                        fontWeight: 700,
+                        padding: '0.35rem 0.75rem',
+                        borderRadius: '6px',
+                        textDecoration: 'none',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '0.35rem',
+                      }}
+                    >
+                      Abrir Link Direto do Desafio <ExternalLink size={13} />
+                    </a>
+                  )}
+                </div>
+
+                <div style={{ fontSize: '1.02rem', fontWeight: 800, color: '#2E1065', lineHeight: 1.35 }}>
+                  {oiChallenge?.title || lead.technical_challenge || 'Chamamento Público de Inovação Aberta'}
+                </div>
+
+                <div style={{ fontSize: '0.76rem', color: '#5B21B6', fontWeight: 700 }}>
+                  Portal / Fonte:{' '}
+                  <span style={{ color: '#1E1B4B', fontWeight: 600 }}>
+                    {oiChallenge?.source_name || lead.signal_origin || 'Portal Corporativo / Inovação Aberta'}
+                  </span>
+                </div>
+
+                {oiChallenge?.excerpt && (
+                  <div style={{
+                    backgroundColor: '#FFFFFF',
+                    border: '1px solid #DDD6FE',
+                    borderRadius: '6px',
+                    padding: '0.65rem 0.85rem',
+                    fontSize: '0.8rem',
+                    color: '#1E293B',
+                    lineHeight: 1.5,
+                  }}>
+                    {oiChallenge.excerpt}
+                  </div>
+                )}
+
+                <div style={{ fontSize: '0.72rem', color: '#4C1D95' }}>
+                  <strong>Modo de Abordagem:</strong> Proposta e RAG configurados em modo de <em>Resposta Direta ao Desafio Público</em> (constitui contacto legítimo B2B mesmo em países de opt-in estrito como CH UWG Art. 3(1)(o) e DE UWG §7).
+                </div>
+              </div>
+            );
+          })()}
           
           {/* Top 3 Cards Grid */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
@@ -1469,18 +1617,23 @@ export const LeadDetailModal: React.FC<Props> = ({ lead, onClose, onUpdateStatus
           {(() => {
             const leadTaxRule = getTaxIncentiveRule(lead.country);
             const isPtLead = leadTaxRule.country === 'PT';
+            const isChLead = leadTaxRule.country === 'CH';
             const trackTaxTag = isPtLead
               ? 'SIFIDE'
+              : isChLead
+              ? 'Bilateral CH (sem STAF)'
               : leadTaxRule.country === 'ES'
               ? 'Líq. est. Art. 35 LIS'
               : `Líq. est. ${leadTaxRule.country}`;
             const getTrackNetCost = (t: ProjectTrack) =>
-              t.net_cost_after_tax_credit ??
-              (t.tax_credit_rate != null
-                ? t.net_cost_sifide
-                : isPtLead
-                ? t.net_cost_sifide
-                : Math.round(t.estimated_price * (1 - leadTaxRule.rate) * 100) / 100);
+              isChLead
+                ? t.estimated_price
+                : t.net_cost_after_tax_credit ??
+                  (t.tax_credit_rate != null
+                    ? t.net_cost_sifide
+                    : isPtLead
+                    ? t.net_cost_sifide
+                    : Math.round(t.estimated_price * (1 - leadTaxRule.rate) * 100) / 100);
             return (
           <div style={{
             border: '1px solid #E4E4E4',
@@ -1493,7 +1646,7 @@ export const LeadDetailModal: React.FC<Props> = ({ lead, onClose, onUpdateStatus
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                 <Calculator size={18} color="#1724A9" />
                 <h4 style={{ fontSize: '0.96rem', fontWeight: 700, color: '#031B4E', textTransform: 'uppercase', letterSpacing: '0.04em', margin: 0 }}>
-                  Passo 3: Orçamentação Paramétrica CPQ &amp; {isPtLead ? 'Simulação Fiscal SIFIDE II' : `Enquadramento Fiscal (${leadTaxRule.label})`}
+                  Passo 3: Orçamentação Paramétrica CPQ &amp; {isPtLead ? 'Simulação Fiscal SIFIDE II' : isChLead ? 'Enquadramento Bilateral CH (Sem STAF Art. 25a)' : `Enquadramento Fiscal (${leadTaxRule.label})`}
                 </h4>
               </div>
               {(ragBrief?.cost_unit || ragBrief?.sector_regime?.cost_unit) && (
@@ -1502,6 +1655,33 @@ export const LeadDetailModal: React.FC<Props> = ({ lead, onClose, onUpdateStatus
                 </span>
               )}
             </div>
+
+            {isChLead && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem', marginBottom: '1rem' }}>
+                {lead.is_open_innovation ? (
+                  <div style={{ backgroundColor: '#ECFDF5', border: '1px solid #6EE7B7', borderLeft: '4px solid #059669', borderRadius: '2px', padding: '0.7rem 0.9rem', fontSize: '0.76rem', color: '#064E3B', lineHeight: 1.45 }}>
+                    <div style={{ fontWeight: 800, color: '#047857', display: 'flex', alignItems: 'center', gap: '0.35rem', marginBottom: '0.2rem' }}>
+                      🚀 Exceção Legal Suíça (UWG Art. 3(1)(o)) — Resposta Direta a Desafio Público Desbloqueada
+                    </div>
+                    Esta empresa publicou um <strong>Desafio de Inovação Aberta Ativo</strong>. Responder diretamente a um chamamento público de inovação constitui contacto legítimo B2B solicitado, desbloqueando a resposta direta com identificação completa do remetente e opção de opt-out.
+                  </div>
+                ) : (
+                  <div style={{ backgroundColor: '#FEF2F2', border: '1px solid #FECACA', borderLeft: '4px solid #DC2626', borderRadius: '2px', padding: '0.7rem 0.9rem', fontSize: '0.76rem', color: '#7F1D1D', lineHeight: 1.45 }}>
+                    <div style={{ fontWeight: 800, color: '#B91C1C', display: 'flex', alignItems: 'center', gap: '0.35rem', marginBottom: '0.2rem' }}>
+                      <AlertTriangle size={14} /> Conformidade Legal Suíça (UWG Art. 3(1)(o) &amp; revFADP) — Cold Email em Massa BLOQUEADO
+                    </div>
+                    Envio automatizado de cold emails em massa exige opt-in prévio na Suíça. Canal obrigatório de 1.º contacto:{' '}
+                    <strong>LinkedIn / Telefone / Abordagem Executiva 1-a-1</strong>, com identificação completa do remetente e opção explícita de opt-out.
+                  </div>
+                )}
+                <div style={{ backgroundColor: '#EFF6FF', border: '1px solid #BFDBFE', borderLeft: '4px solid #1D4ED8', borderRadius: '2px', padding: '0.7rem 0.9rem', fontSize: '0.76rem', color: '#1E3A8A', lineHeight: 1.45 }}>
+                  <div style={{ fontWeight: 800, color: '#1E40AF', marginBottom: '0.2rem' }}>
+                    Rigor Fiscal Suíça (Art. 25a STAF) &amp; Enquadramento Bilateral CH–PT
+                  </div>
+                  A super-dedução cantonal suíça <strong>Art. 25a STAF não se aplica a I&amp;D executado em Portugal</strong> (0% crédito STAF). O retorno económico assenta na eficiência de custo laboratorial em Portugal face aos custos internos na Suíça, na conformidade regulatória para exportação UE (<strong>PPWR, REACH, ESPR</strong>) e na elegibilidade para projetos colaborativos bilaterais <strong>Innosuisse + ANI / Eurostars / Eureka</strong>.
+                </div>
+              </div>
+            )}
 
             {ragBrief?.project_tracks && ragBrief.project_tracks.length > 0 && (() => {
               const tracks = ragBrief.project_tracks;
@@ -1770,13 +1950,26 @@ export const LeadDetailModal: React.FC<Props> = ({ lead, onClose, onUpdateStatus
                     <div style={{ fontSize: '0.72rem', color: '#475569' }}>
                       Total: €{cpqResult.total_proposal_price.toLocaleString()} + IVA
                     </div>
+                    {cpqResult.country === 'CH' && (() => {
+                      const ext = cpqResult as CPQCalculationResult & {
+                        monthly_retainer_chf?: number;
+                        total_proposal_price_chf?: number;
+                      };
+                      const mChf = ext.monthly_retainer_chf ?? Math.round((cpqResult.monthly_retainer_eur ?? 0) * 0.94);
+                      const tChf = ext.total_proposal_price_chf ?? Math.round(cpqResult.total_proposal_price * 0.94);
+                      return (
+                        <div style={{ fontSize: '0.7rem', color: '#1e40af', fontWeight: 700, marginTop: '0.2rem' }}>
+                          Equiv. indicativa CHF: ~CHF {mChf.toLocaleString()}/mês · Total ~CHF {tChf.toLocaleString()}
+                        </div>
+                      );
+                    })()}
                   </div>
 
-                  <div style={{ backgroundColor: cpqResult.country === 'ES' ? '#eff6ff' : '#f0fdf4', padding: '0.75rem', borderRadius: '8px', border: `1px solid ${cpqResult.country === 'ES' ? '#bfdbfe' : '#bbf7d0'}` }}>
-                    <span style={{ fontSize: '0.75rem', fontWeight: 700, color: cpqResult.country === 'ES' ? '#1e40af' : '#166534' }}>
-                      {cpqResult.fiscal_framework?.program_name || `SIFIDE II (${cpqResult.sifide_rate})`}
+                  <div style={{ backgroundColor: cpqResult.country === 'PT' ? '#f0fdf4' : '#eff6ff', padding: '0.75rem', borderRadius: '8px', border: `1px solid ${cpqResult.country === 'PT' ? '#bbf7d0' : '#bfdbfe'}` }}>
+                    <span style={{ fontSize: '0.75rem', fontWeight: 700, color: cpqResult.country === 'PT' ? '#166534' : '#1e40af' }}>
+                      {cpqResult.fiscal_framework?.program_name || (cpqResult.country === 'PT' ? `SIFIDE II (${cpqResult.sifide_rate})` : 'Enquadramento Fiscal & Bilateral')}
                     </span>
-                    {cpqResult.country === 'ES' ? (
+                    {cpqResult.country !== 'PT' ? (
                       <div style={{ fontSize: '0.74rem', color: '#1e3a8a', marginTop: '0.25rem', lineHeight: 1.4 }}>
                         {cpqResult.fiscal_framework?.summary}
                       </div>

@@ -22,6 +22,9 @@ PAIN_MATURITY_EXPLICIT = "Dor Explícita"
 PAIN_MATURITY_RD_ACTIVE = "I&D Ativo / Histórico"
 PAIN_MATURITY_REGULATORY = "Pressão Regulatória"
 
+OPEN_INNOVATION_SIGNAL_TYPE = "Desafio de Inovação Aberta Ativo"
+OPEN_INNOVATION_SCORE_BONUS = 20
+
 PAIN_MATURITY_ORDER = (
     PAIN_MATURITY_EXPLICIT,
     PAIN_MATURITY_RD_ACTIVE,
@@ -82,6 +85,30 @@ _EXPLICIT_OPEN_INNOVATION_MARKERS = (
 )
 
 
+def is_open_innovation_signal(signal: Dict[str, Any]) -> bool:
+    """Verifica se um sinal corresponde ao tipo canónico de Desafio de Inovação Aberta Ativo."""
+    if not isinstance(signal, dict):
+        return False
+    st = str(signal.get("signal_type") or "").strip().lower()
+    return st == OPEN_INNOVATION_SIGNAL_TYPE.lower()
+
+
+def extract_open_innovation_challenge(signals: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, str]]:
+    """
+    Extrai o desafio de Inovação Aberta ativo mais recente a partir de `lead_signals`.
+    Devolve dict `{title, source_name, source_url, excerpt}` ou `None`.
+    """
+    for s in signals or []:
+        if is_open_innovation_signal(s):
+            return {
+                "title": str(s.get("title") or "").strip(),
+                "source_name": str(s.get("source_name") or "").strip(),
+                "source_url": str(s.get("source_url") or "").strip(),
+                "excerpt": str(s.get("excerpt") or "").strip(),
+            }
+    return None
+
+
 def classify_lead_pain_maturity(
     lead: Dict[str, Any],
     signals: List[Dict[str, Any]],
@@ -93,7 +120,13 @@ def classify_lead_pain_maturity(
       - Dor Explícita        : 85 – 100
       - I&D Ativo / Histórico: 70 – 84
       - Pressão Regulatória  : 55 – 69
+
+    Regra de Inovação Aberta:
+      Se existir sinal `Desafio de Inovação Aberta Ativo` (ou `lead.get("is_open_innovation")`),
+      garante classificação `Dor Explícita` e aplica bónus explícito +20 pontos sobre o score
+      calculado (capped em 100 e respeitando o piso de 85 pts da faixa Dor Explícita).
     """
+    open_innovation_signals: List[Dict[str, Any]] = []
     explicit_signals: List[Dict[str, Any]] = []
     rd_signals: List[Dict[str, Any]] = []
     patent_signals: List[Dict[str, Any]] = []
@@ -106,6 +139,11 @@ def classify_lead_pain_maturity(
         t_low = (s.get("title") or "").lower()
         ex_low = (s.get("excerpt") or "").lower()
         blob = f"{st_low} {sn_low} {t_low} {ex_low}"
+
+        # 0. Sinal dedicado de Desafio de Inovação Aberta Ativo (contrato partilhado)
+        if is_open_innovation_signal(s):
+            open_innovation_signals.append(s)
+            continue
 
         # Ignorar hipóteses internas de Seed na deteção de dor explícita (são apenas enquadramento base)
         if st == "Conta-Alvo Seed PT" or t_low.startswith("atividade industrial (tier"):
@@ -147,6 +185,8 @@ def classify_lead_pain_maturity(
     if not rd_signals and any(mk in origin_low for mk in ("cordis", "bdns", "cdti", "perte", "oepm", "epo", "prr", "portugal 2030", "pt2030", "pyme innovadora")):
         rd_signals.append({"signal_type": lead.get("signal_origin")})
 
+    has_open_innovation = bool(open_innovation_signals) or bool(lead.get("is_open_innovation"))
+
     urgency = (lead.get("urgency_level") or "").strip().lower()
     urgency_bonus = 3 if urgency == "crítica" else (2 if urgency == "alta" else 0)
     has_dm = bool(
@@ -157,7 +197,7 @@ def classify_lead_pain_maturity(
     size_low = (lead.get("size_employees") or "").lower()
     is_large = any(tok in size_low for tok in ("250+", "500+", "1000+", "grande"))
 
-    # Regra de Prevalência (do mais quente para o mais frio)
+    # Regra de Prevalência (do mais quente para o mais frio) — score base
     if explicit_signals:
         # Categoria 1: Dor Explícita -> 85 a 100 pts
         score = 85
@@ -171,9 +211,9 @@ def classify_lead_pain_maturity(
             score += 2
         if is_large:
             score += 1
-        return PAIN_MATURITY_EXPLICIT, max(85, min(100, int(score)))
-
-    if rd_signals or patent_signals:
+        base_category = PAIN_MATURITY_EXPLICIT
+        base_score = max(85, min(100, int(score)))
+    elif rd_signals or patent_signals:
         # Categoria 2: I&D Ativo / Histórico -> 70 a 84 pts
         score = 72
         score += min(4, max(0, len(rd_signals) - 1) * 2)
@@ -184,20 +224,28 @@ def classify_lead_pain_maturity(
             score += 2
         if ecosystem_signals:
             score += 1
-        return PAIN_MATURITY_RD_ACTIVE, max(70, min(84, int(score)))
+        base_category = PAIN_MATURITY_RD_ACTIVE
+        base_score = max(70, min(84, int(score)))
+    else:
+        # Categoria 3: Pressão Regulatória -> 55 a 69 pts
+        score = 57
+        score += urgency_bonus
+        if ecosystem_signals:
+            score += 3
+        if has_dm:
+            score += 3
+        if has_site:
+            score += 2
+        if is_large:
+            score += 2
+        base_category = PAIN_MATURITY_REGULATORY
+        base_score = max(55, min(69, int(score)))
 
-    # Categoria 3: Pressão Regulatória -> 55 a 69 pts
-    score = 57
-    score += urgency_bonus
-    if ecosystem_signals:
-        score += 3
-    if has_dm:
-        score += 3
-    if has_site:
-        score += 2
-    if is_large:
-        score += 2
-    return PAIN_MATURITY_REGULATORY, max(55, min(69, int(score)))
+    if has_open_innovation:
+        boosted = min(100, int(base_score) + OPEN_INNOVATION_SCORE_BONUS)
+        return PAIN_MATURITY_EXPLICIT, max(85, boosted)
+
+    return base_category, base_score
 
 
 def get_commercial_approach_profile(

@@ -517,20 +517,24 @@ export const FeasibilityReportView: React.FC<Props> = ({ report, country }) => {
                         Bruto: <strong>€{track.estimated_price.toLocaleString('pt-PT')}</strong>
                       </div>
                       {(() => {
-                        const netCost =
-                          track.net_cost_after_tax_credit ??
-                          (track.tax_credit_rate != null
-                            ? track.net_cost_sifide
-                            : isPt
-                            ? track.net_cost_sifide
-                            : Math.round(track.estimated_price * (1 - taxRule.rate) * 100) / 100);
+                        const isCh = taxRule.country === 'CH';
+                        const netCost = isCh
+                          ? track.estimated_price
+                          : track.net_cost_after_tax_credit ??
+                            (track.tax_credit_rate != null
+                              ? track.net_cost_sifide
+                              : isPt
+                              ? track.net_cost_sifide
+                              : Math.round(track.estimated_price * (1 - taxRule.rate) * 100) / 100);
                         const netLabel = isPt
                           ? 'Líquido SIFIDE II'
+                          : isCh
+                          ? 'Bilateral CH (sem STAF Art. 25a)'
                           : taxRule.country === 'ES'
                           ? 'Líq. est. Art. 35 LIS'
                           : `Líq. est. (${taxRule.country})`;
                         return (
-                          <div style={{ fontSize: '0.86rem', fontWeight: 800, color: '#059669' }}>
+                          <div style={{ fontSize: '0.86rem', fontWeight: 800, color: isCh ? '#1e40af' : '#059669' }}>
                             {netLabel}: €{netCost.toLocaleString('pt-PT')}
                           </div>
                         );

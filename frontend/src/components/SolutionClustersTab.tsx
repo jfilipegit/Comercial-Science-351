@@ -44,6 +44,7 @@ interface ClusterSummaryItem {
   anchor_scientist_notes: string;
   anchor_validated_at: string;
   member_count: number;
+  open_innovation_count?: number;
   avg_similarity_pct: number;
   total_pipeline_value: number;
   total_tax_credit_value: number;
@@ -65,6 +66,13 @@ interface ClusterMemberItem {
   estimated_budget: number;
   similarity_pct: number;
   is_anchor: boolean;
+  is_open_innovation?: boolean;
+  open_innovation_challenge?: {
+    title: string;
+    source_name: string;
+    source_url?: string;
+    excerpt?: string;
+  } | null;
   scientist_validated: boolean;
   proposal_generated: boolean;
   contact_name: string;
@@ -77,6 +85,7 @@ interface ClusterMemberItem {
   eprivacy: {
     country: string;
     cold_email_allowed: boolean;
+    open_innovation_direct_unlocked?: boolean;
     channel_status: string;
     recommended_channel: string;
     legal_framework: string;
@@ -85,6 +94,7 @@ interface ClusterMemberItem {
 }
 
 interface ClusterDetail extends ClusterSummaryItem {
+  is_hybrid_cluster?: boolean;
   members: ClusterMemberItem[];
 }
 
@@ -93,6 +103,9 @@ interface BatchProposalResult {
   cluster_code: string;
   cluster_name: string;
   generated_count: number;
+  open_innovation_proposals_count?: number;
+  standard_proposals_count?: number;
+  hybrid_mode?: boolean;
   first_contact_no_price: boolean;
   cold_email_blocked_count: number;
   proposals: Array<{
@@ -100,8 +113,18 @@ interface BatchProposalResult {
     company_name: string;
     country: string;
     proposal_language: string;
+    proposal_mode?: string;
+    is_open_innovation?: boolean;
+    subject_line?: string;
+    direct_contact_unlocked?: boolean;
     fiscal_regime: string;
-    eprivacy: { cold_email_allowed: boolean; channel_status: string; recommended_channel: string; warning?: string };
+    eprivacy: {
+      cold_email_allowed: boolean;
+      open_innovation_direct_unlocked?: boolean;
+      channel_status: string;
+      recommended_channel: string;
+      warning?: string;
+    };
     outreach_narrative: string;
     fiscal_framework_text: string;
   }>;
@@ -144,7 +167,7 @@ export const SolutionClustersTab: React.FC<SolutionClustersTabProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [batchProposals, setBatchProposals] = useState<BatchProposalResult | null>(null);
   const [visibleMembersLimit, setVisibleMembersLimit] = useState<number>(60);
-  const [painMaturityFilter, setPainMaturityFilter] = useState<'' | 'Dor Explícita' | 'I&D Ativo / Histórico' | 'Pressão Regulatória'>('');
+  const [painMaturityFilter, setPainMaturityFilter] = useState<'' | 'Dor Explícita' | 'I&D Ativo / Histórico' | 'Pressão Regulatória' | 'OPEN_INNOVATION'>('');
 
   useEffect(() => {
     setVisibleMembersLimit(60);
@@ -219,7 +242,7 @@ export const SolutionClustersTab: React.FC<SolutionClustersTabProps> = ({
   }, [fetchDetail]);
 
   const availableCountries = useMemo(() => {
-    const set = new Set<string>(['PT', 'ES']);
+    const set = new Set<string>(['PT', 'ES', 'CH']);
     clusters.forEach((c) => Object.keys(c.countries || {}).forEach((k) => set.add(k)));
     return Array.from(set);
   }, [clusters]);
@@ -289,8 +312,12 @@ export const SolutionClustersTab: React.FC<SolutionClustersTabProps> = ({
       setBatchProposals(json);
       setFeedback(
         `${json.generated_count} propostas de 1.º contacto (sem preço, idioma e incentivo fiscal local adaptados) geradas em lote.${
+          (json.open_innovation_proposals_count || 0) > 0
+            ? ` Modo Híbrido: ${json.open_innovation_proposals_count} em Resposta a Desafio de Inovação Aberta + ${json.standard_proposals_count ?? 0} padrão.`
+            : ''
+        }${
           json.cold_email_blocked_count > 0
-            ? ` Atenção: ${json.cold_email_blocked_count} empresas em países com bloqueio de cold email (DE/DK).`
+            ? ` Atenção: ${json.cold_email_blocked_count} empresas sem desafio aberto em países com bloqueio de cold email (CH/DE/DK — opt-in obrigatório).`
             : ''
         }`
       );
@@ -472,6 +499,23 @@ export const SolutionClustersTab: React.FC<SolutionClustersTabProps> = ({
                       {clu.anchor_validated ? '✓ Validado' : 'Pendente'}
                     </span>
                   </div>
+                  {(clu.open_innovation_count || 0) > 0 && (
+                    <div>
+                      <span style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        fontSize: '0.66rem',
+                        fontWeight: 800,
+                        backgroundColor: '#F5F3FF',
+                        color: '#6D28D9',
+                        border: '1px solid #C4B5FD',
+                        padding: '0.1rem 0.45rem',
+                        borderRadius: '2px',
+                      }}>
+                        🚀 {clu.open_innovation_count} Inovação Aberta
+                      </span>
+                    </div>
+                  )}
                   <div style={{ fontSize: '0.82rem', fontWeight: 700, color: '#031B4E', lineHeight: 1.3 }}>
                     {clu.cluster_name}
                   </div>
@@ -519,6 +563,11 @@ export const SolutionClustersTab: React.FC<SolutionClustersTabProps> = ({
                       <span style={{ fontSize: '0.72rem', fontWeight: 700, backgroundColor: '#F4F8FF', color: '#031B4E', border: '1px solid #D5E0F7', padding: '0.16rem 0.5rem', borderRadius: '2px' }}>
                         {detail.target_trl} · {detail.regulatory_trigger}
                       </span>
+                      {(detail.open_innovation_count || 0) > 0 && (
+                        <span style={{ fontSize: '0.72rem', fontWeight: 800, backgroundColor: '#F5F3FF', color: '#6D28D9', border: '1px solid #C4B5FD', padding: '0.16rem 0.55rem', borderRadius: '2px' }}>
+                          🚀 {detail.open_innovation_count} Inovação Aberta{detail.is_hybrid_cluster ? ' · Cluster Híbrido' : ''}
+                        </span>
+                      )}
                     </div>
                     <h3 style={{ margin: '0.5rem 0 0.25rem', fontSize: '1.05rem', fontWeight: 700, color: '#031B4E' }}>
                       {detail.cluster_name}
@@ -652,10 +701,23 @@ export const SolutionClustersTab: React.FC<SolutionClustersTabProps> = ({
 
               {/* Ações em Lote: Validação Científica & Geração de Propostas Multi-País */}
               <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', border: '1px solid #e2e8f0', padding: '1.1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-                <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                   <Sparkles size={16} color="#7c3aed" />
                   Ações em Lote ({selectedLeadIds.length} empresas selecionadas no cluster)
+                  {(detail.open_innovation_count || 0) > 0 && (
+                    <span style={{ fontSize: '0.68rem', fontWeight: 800, backgroundColor: '#F5F3FF', color: '#6D28D9', border: '1px solid #C4B5FD', padding: '0.14rem 0.5rem', borderRadius: '4px' }}>
+                      🚀 Modo Híbrido Ativo (Bifurcação Automática de Minutas)
+                    </span>
+                  )}
                 </div>
+
+                {(detail.open_innovation_count || 0) > 0 && (
+                  <div style={{ backgroundColor: '#F5F3FF', border: '1px solid #DDD6FE', borderLeft: '4px solid #6D28D9', borderRadius: '6px', padding: '0.55rem 0.8rem', fontSize: '0.74rem', color: '#3B0764', lineHeight: 1.4 }}>
+                    <strong>Propostas em Lote em Modo Híbrido:</strong> As <strong>{detail.open_innovation_count}</strong> empresa(s) com{' '}
+                    <strong>🚀 Inovação Aberta</strong> recebem automaticamente a minuta direta{' '}
+                    <em>"Resposta ao Desafio de Inovação Aberta [Título]"</em> (desbloqueando contacto direto mesmo em CH/DE), enquanto as restantes empresas do cluster recebem a minuta padrão adaptada ao país e temperatura.
+                  </div>
+                )}
 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.65rem' }}>
                   <input
@@ -728,15 +790,36 @@ export const SolutionClustersTab: React.FC<SolutionClustersTabProps> = ({
                 {batchProposals && (
                   <div style={{ backgroundColor: '#f8fafc', borderRadius: '8px', border: '1px solid #cbd5e1', padding: '0.85rem', maxHeight: '260px', overflowY: 'auto' }}>
                     <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#0f172a', marginBottom: '0.5rem' }}>
-                      Propostas 1.º Contacto Geradas ({batchProposals.generated_count}) — Regra "Sem Preço" Ativa:
+                      Propostas 1.º Contacto Geradas ({batchProposals.generated_count}) — Regra "Sem Preço" Ativa
+                      {(batchProposals.open_innovation_proposals_count || 0) > 0 && (
+                        <span style={{ marginLeft: '0.45rem', color: '#6D28D9' }}>
+                          · Modo Híbrido: 🚀 {batchProposals.open_innovation_proposals_count} Resposta a Desafio / {batchProposals.standard_proposals_count ?? 0} Padrão
+                        </span>
+                      )}
                     </div>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
                       {batchProposals.proposals.map((p) => (
-                        <div key={p.lead_id} style={{ backgroundColor: '#ffffff', padding: '0.55rem 0.7rem', borderRadius: '6px', border: '1px solid #e2e8f0', fontSize: '0.74rem' }}>
+                        <div key={p.lead_id} style={{ backgroundColor: '#ffffff', padding: '0.55rem 0.7rem', borderRadius: '6px', border: p.is_open_innovation ? '1px solid #C4B5FD' : '1px solid #e2e8f0', fontSize: '0.74rem' }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem', fontWeight: 700 }}>
-                            <span>{p.company_name} ({p.country})</span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                              {p.company_name} ({p.country})
+                              {p.is_open_innovation ? (
+                                <span style={{ fontSize: '0.64rem', fontWeight: 800, backgroundColor: '#F5F3FF', color: '#6D28D9', border: '1px solid #C4B5FD', padding: '0.06rem 0.35rem', borderRadius: '3px' }}>
+                                  🚀 Resposta a Desafio
+                                </span>
+                              ) : (
+                                <span style={{ fontSize: '0.64rem', fontWeight: 700, backgroundColor: '#F1F5F9', color: '#475569', padding: '0.06rem 0.35rem', borderRadius: '3px' }}>
+                                  Minuta Padrão
+                                </span>
+                              )}
+                            </span>
                             <span style={{ color: '#2563eb' }}>Idioma: {p.proposal_language} · {p.fiscal_regime}</span>
                           </div>
+                          {p.subject_line && (
+                            <div style={{ marginTop: '0.2rem', fontSize: '0.72rem', fontWeight: 700, color: '#5B21B6' }}>
+                              {p.subject_line}
+                            </div>
+                          )}
                           <div style={{ marginTop: '0.2rem', color: p.eprivacy.cold_email_allowed ? '#047857' : '#b91c1c', fontWeight: 600 }}>
                             Canal RGPD/ePrivacy: {p.eprivacy.channel_status} ({p.eprivacy.recommended_channel})
                           </div>
@@ -749,25 +832,39 @@ export const SolutionClustersTab: React.FC<SolutionClustersTabProps> = ({
 
               {/* Tabela de Empresas Correlacionadas no Cluster */}
               {(() => {
+                const sortedMembers = [...detail.members].sort(
+                  (a, b) =>
+                    Number(Boolean(b.is_open_innovation)) - Number(Boolean(a.is_open_innovation)) ||
+                    (b.lead_score || 0) - (a.lead_score || 0) ||
+                    Number(Boolean(b.is_anchor)) - Number(Boolean(a.is_anchor))
+                );
                 const painCounts = {
-                  all: detail.members.length,
+                  all: sortedMembers.length,
+                  openInnovation: 0,
                   'Dor Explícita': 0,
                   'I&D Ativo / Histórico': 0,
                   'Pressão Regulatória': 0,
                 };
-                for (const m of detail.members) {
-                  const k = (m.tipo_dor_lead || 'Pressão Regulatória') as keyof typeof painCounts;
+                for (const m of sortedMembers) {
+                  if (m.is_open_innovation) painCounts.openInnovation += 1;
+                  const k = (m.tipo_dor_lead || 'Pressão Regulatória') as 'Dor Explícita' | 'I&D Ativo / Histórico' | 'Pressão Regulatória';
                   if (k in painCounts) painCounts[k] += 1;
                   else painCounts['Pressão Regulatória'] += 1;
                 }
-                const filteredMembers = painMaturityFilter
-                  ? detail.members.filter((m) => (m.tipo_dor_lead || 'Pressão Regulatória') === painMaturityFilter)
-                  : detail.members;
-                const pillOptions: Array<{ key: '' | 'Dor Explícita' | 'I&D Ativo / Histórico' | 'Pressão Regulatória'; label: string; count: number; color: string; bg: string; border: string }> = [
+                const filteredMembers =
+                  painMaturityFilter === 'OPEN_INNOVATION'
+                    ? sortedMembers.filter((m) => Boolean(m.is_open_innovation))
+                    : painMaturityFilter
+                    ? sortedMembers.filter((m) => (m.tipo_dor_lead || 'Pressão Regulatória') === painMaturityFilter)
+                    : sortedMembers;
+                const pillOptions: Array<{ key: '' | 'Dor Explícita' | 'I&D Ativo / Histórico' | 'Pressão Regulatória' | 'OPEN_INNOVATION'; label: string; count: number; color: string; bg: string; border: string }> = [
                   { key: '', label: 'Todas', count: painCounts.all, color: '#031B4E', bg: '#F4F8FF', border: '#C7D7FE' },
                   { key: 'Dor Explícita', label: 'Dor Explícita • Quente', count: painCounts['Dor Explícita'], color: '#B91C1C', bg: '#FEF2F2', border: '#FECACA' },
                   { key: 'I&D Ativo / Histórico', label: 'I&D Ativo / Histórico • Morna', count: painCounts['I&D Ativo / Histórico'], color: '#1D4ED8', bg: '#EFF6FF', border: '#BFDBFE' },
                   { key: 'Pressão Regulatória', label: 'Pressão Regulatória • Fria', count: painCounts['Pressão Regulatória'], color: '#475569', bg: '#F1F5F9', border: '#CBD5E1' },
+                  ...(painCounts.openInnovation > 0
+                    ? [{ key: 'OPEN_INNOVATION' as const, label: '🚀 Inovação Aberta', count: painCounts.openInnovation, color: '#6D28D9', bg: '#F5F3FF', border: '#C4B5FD' }]
+                    : []),
                 ];
                 return (
               <div style={{ backgroundColor: '#ffffff', borderRadius: '2px', border: '1px solid #E4E4E4', overflow: 'hidden' }}>
@@ -879,16 +976,40 @@ export const SolutionClustersTab: React.FC<SolutionClustersTabProps> = ({
                                   </span>
                                 );
                               })()}
+                              {m.is_open_innovation && (
+                                <span
+                                  title={m.open_innovation_challenge?.title || 'Desafio de Inovação Aberta Ativo'}
+                                  style={{
+                                    fontSize: '0.62rem',
+                                    fontWeight: 800,
+                                    padding: '0.08rem 0.42rem',
+                                    borderRadius: '2px',
+                                    backgroundColor: '#F5F3FF',
+                                    color: '#6D28D9',
+                                    border: '1px solid #C4B5FD',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  🚀 Inovação Aberta
+                                </span>
+                              )}
                             </div>
                             <div style={{ fontSize: '0.69rem', color: '#64748b' }}>
                               {m.city || m.country} · Score {m.lead_score} · {fmtEur(m.estimated_budget)}
+                              {m.open_innovation_challenge?.title ? ` · Desafio: ${m.open_innovation_challenge.title.slice(0, 60)}` : ''}
                             </div>
                           </td>
                           <td style={{ padding: '0.55rem 0.75rem' }}>
                             <div style={{ fontWeight: 700, color: '#1e293b' }}>{m.country}</div>
                             <div style={{ fontSize: '0.68rem', color: m.eprivacy.cold_email_allowed ? '#047857' : '#b91c1c', display: 'flex', alignItems: 'center', gap: '0.2rem' }}>
                               {!m.eprivacy.cold_email_allowed && <ShieldAlert size={11} />}
-                              {m.eprivacy.cold_email_allowed ? 'Email B2B OK' : 'Cold Email BLOQUEADO'}
+                              {m.eprivacy.open_innovation_direct_unlocked
+                                ? '🚀 Desbloqueado (Resposta a Desafio)'
+                                : m.eprivacy.cold_email_allowed
+                                ? 'Email B2B OK'
+                                : m.country === 'CH'
+                                ? 'Bloqueado UWG (LinkedIn/Tel 1-a-1)'
+                                : 'Cold Email BLOQUEADO'}
                             </div>
                           </td>
                           <td style={{ padding: '0.55rem 0.75rem' }}>
